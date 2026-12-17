@@ -77,10 +77,14 @@ class GeneratedThumbnailTest extends TestCase
     public function test_frames_sent_with_the_finish_are_cleaned_too(): void
     {
         config(['services.upload18.api_key' => 'site-key-for-tests-0002', 'services.upload18.api_url' => 'https://upload18.test/api']);
+        // 1.3.0: the status check reads GET /uploadstatus, whose answer carries the did/vid/state at the top level (not a
+        // /myvideo list). An answer without a status counts as an outage (ADDENDUM A9), so the did/vid/zt must be here.
         Http::fake(fn (HttpRequest $request) => Http::response([
             'status' => 'success',
-            'data' => [['id' => 4242, 'vid' => 'vidS20', 'zt' => '2', 'duration' => '00:10', 'size_bytes' => 2048]],
-            'total_page' => 1,
+            'id' => 4242,
+            'vid' => 'vidS20',
+            'zt' => '2',
+            'duration' => '00:10',
         ]));
         $member = User::factory()->create();
 

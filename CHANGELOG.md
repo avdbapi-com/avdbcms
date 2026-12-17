@@ -5,6 +5,34 @@ only raises the last number, a release with new features the middle one.
 How to update your site: [UPGRADE.md](UPGRADE.md). Every release with its files:
 https://github.com/avdbapi-com/avdbcms/releases
 
+## 1.3.1 (2026-12-17)
+
+A small follow-up to 1.3.0 that fixes a few things found right after release. Nothing here changes how Upload18 works
+or needs anything from you: sites on 1.3.0 (or earlier) update with one click in **Tools › Updates**, and this release
+makes no database changes. If you have not moved to 1.3.0 yet, read its notes below first — the one step that needs you
+(creating your own Upload18 key) is there, not here.
+
+### Fixes
+
+- **Admin search (Ctrl/⌘+K) no longer errors on a site that has used Upload18.** After an upload, the site records a few
+  Upload18 values for itself (the current playback domain, the storage-node host). On 1.3.0 these could make the admin's
+  quick-search index stop with an error. They are now kept as internal values, out of the settings list, so search and
+  the settings pages open cleanly. (They were never meant to be edited by hand; to set the player domain yourself, use
+  **Upload18 player domain** in **Settings › Videos & uploads**.)
+- **"Test Upload18 connection" and "Show this server's public IP" now sit on the right page.** The two buttons on the
+  Upload18 connection card are tied to **Settings › Videos & uploads** for breadcrumbs and the active menu item.
+- **German now uses the formal "Sie" in the upload window.** Six upload-progress messages (assembling, re-encoding,
+  processing failed, could not register yet, not saved yet, upload timed out) said the informal "du"; they now match the
+  formal tone of the rest of the site.
+- **Japanese writes "category" one way.** The two Upload18 "My categories" settings used a different spelling
+  (カテゴリー) than the rest of the admin (カテゴリ); they now match.
+- **Right-to-left admin: the Upload18 chunk-size hint reads correctly.** On an Arabic (or other right-to-left) admin, the
+  size in the chunk-size help no longer reads unit-first.
+
+This release also brings the test suite in line with 1.3.0's behaviour (the Upload18 node-upload contract, the widened
+Content-Security-Policy for Upload18 playback, and the TLS checks on poster downloads); those are test-only and change
+nothing on your site.
+
 ## 1.3.0 (2026-12-17)
 
 Upload18, the video host that AVDBCMS uploads to and plays from, has moved to a new home, **upload18.to**, with a new and

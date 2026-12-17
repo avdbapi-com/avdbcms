@@ -16,8 +16,10 @@ use Tests\TestCase;
 /**
  * Security plan S22: the admin's connection and stream tests and the import bases never reach this server, its private
  * network or a cloud metadata address (a refused address is never fetched), redirects are followed only to public
- * addresses, and the provider APIs are fetched with TLS verification (only the six media-host probes keep it off: they
- * store a duration or a checked poster, and third-party hosts with broken certificates would only lose those).
+ * addresses, and outbound fetches are made with TLS verification. Since SECURITY-7 that includes the poster downloads
+ * and the embed/m3u8 duration probes; only the two self-probes keep verification off, where this site asks itself
+ * through 127.0.0.1 under its own name (an origin certificate would not verify) for a random test file it just wrote,
+ * so a certificate error can neither hide the server nor forge an answer.
  */
 class AdminOutboundFetchTest extends TestCase
 {
@@ -112,7 +114,7 @@ class AdminOutboundFetchTest extends TestCase
         $this->assertSame('https://avdbapi.com/api.php/provide/vod', json_decode((string) $settings, true)['api_base_url'] ?? null);
     }
 
-    public function test_tls_verification_stays_off_only_at_the_six_media_host_probes(): void
+    public function test_tls_verification_stays_off_only_at_the_two_self_probes(): void
     {
         $sites = [];
 
@@ -124,10 +126,10 @@ class AdminOutboundFetchTest extends TestCase
             }
         }
 
+        // SECURITY-7 re-enabled TLS verification on the poster downloads (Console/Commands/ImportAvdbVideos.php and
+        // ImportXvidVideos.php) and the embed/m3u8 duration probes (Support/RemoteVideoDuration.php), so none of those
+        // keep 'verify' => false any more. Only the two self-probes below do.
         $expected = [
-            'Console/Commands/ImportAvdbVideos.php' => 1, // remote posters
-            'Console/Commands/ImportXvidVideos.php' => 1, // remote posters
-            'Support/RemoteVideoDuration.php' => 4,       // embed and m3u8 duration probes
             // The storage/ check (S03) asks this site itself for a random test file it just wrote, also through
             // 127.0.0.1 with the site's name, where an origin certificate (Cloudflare origin CA, a panel's own) does
             // not verify: a certificate error must not hide a server that hands out storage/. Nothing is sent.

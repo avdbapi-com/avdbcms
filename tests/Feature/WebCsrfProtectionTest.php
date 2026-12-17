@@ -148,6 +148,10 @@ class WebCsrfProtectionTest extends TestCase
      * withoutMiddleware). Only two framework routes do that: Laravel's broadcasting/auth (it signs a private channel for
      * the current session and its answer cannot be read cross-site) and Cashier's own stripe/webhook (unused: the site's
      * webhook is /stripe-webhook, and Cashier's route may stop being registered, hence a subset check).
+     *
+     * laravel-debugbar's _debugbar/* routes (e.g. cache/{key}, queries/explain) also run without CSRF middleware, but the
+     * package is require-dev: a production install (composer --no-dev) never registers them, so they appear only in this
+     * dev/test environment. They belong to a dev tool this app does not own and are skipped below.
      */
     public function test_no_other_mutating_route_skips_csrf(): void
     {
@@ -156,6 +160,11 @@ class WebCsrfProtectionTest extends TestCase
 
         foreach ($router->getRoutes() as $route) {
             if (array_diff($route->methods(), ['GET', 'HEAD', 'OPTIONS']) === []) {
+                continue;
+            }
+
+            // Skip laravel-debugbar's dev-only _debugbar/* routes (require-dev; absent from a --no-dev production build).
+            if (Str::startsWith($route->uri(), '_debugbar/')) {
                 continue;
             }
 

@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Enums\VideoStatus;
 use App\Models\Video;
 use App\Support\CorsConfig;
+use App\Support\Upload18\Upload18Hosts;
+use App\Support\Upload18\Upload18Playback;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -25,18 +27,32 @@ class BrowserSecurityHeadersTest extends TestCase
             'site.xss_protection' => true,
         ]);
 
-        $this->withServerVariables([
+        $response = $this->withServerVariables([
             'HTTPS' => 'on',
             'HTTP_HOST' => 'avdbcms.example',
-        ])
-            ->get(route('pages.home'))
-            ->assertOk()
+        ])->get(route('pages.home'));
+
+        $response->assertOk()
             ->assertHeader('X-XSS-Protection', '1; mode=block')
             ->assertHeader('X-Content-Type-Options', 'nosniff')
             ->assertHeader('Referrer-Policy', 'no-referrer-when-downgrade')
             ->assertHeader('X-Frame-Options', 'SAMEORIGIN')
-            ->assertHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains')
-            ->assertHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none';");
+            ->assertHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+
+        // 1.3.0: the Security middleware keeps the admin's base policy but widens it for Upload18 — frame-src for the
+        // player and connect-src for the API/node host. The playback domain rotates (default playrandom.click), so
+        // derive it from the same source of truth the middleware uses instead of hard-coding a host that changes;
+        // upload18.to is a fixed constant.
+        $csp = (string) $response->headers->get('Content-Security-Policy');
+        $playbackSources = implode(' ', array_map(
+            static fn (string $host): string => 'https://'.$host,
+            Upload18Playback::frameHosts()
+        ));
+
+        $this->assertStringContainsString("default-src 'self'", $csp);
+        $this->assertStringContainsString("frame-ancestors 'none'", $csp);
+        $this->assertStringContainsString("frame-src 'self' ".$playbackSources, $csp);
+        $this->assertStringContainsString("connect-src 'self' ".Upload18Hosts::SITE_URL, $csp);
     }
 
     public function test_embed_response_keeps_frame_exception_and_embed_csp_allowlist(): void

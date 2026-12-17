@@ -71,15 +71,15 @@ class QueueMediaEmailSmokeTest extends TestCase
         Queue::fake();
 
         $user = User::factory()->create(['is_admin' => true]);
+        // 1.3.0: the status check reads GET /uploadstatus, whose answer carries the did/vid/state at the top level (not a
+        // /myvideo list). An answer without a status counts as an outage (ADDENDUM A9), so the did/vid/zt must be here.
         Http::fake([
             '*' => Http::response([
-                'data' => [[
-                    'id' => 'upload18-did-123',
-                    'vid' => 'embed-code-123',
-                    'zt' => '2',
-                    'duration' => '1:30',
-                ]],
-                'total_page' => 1,
+                'status' => 'success',
+                'id' => 'upload18-did-123',
+                'vid' => 'embed-code-123',
+                'zt' => '2',
+                'duration' => '1:30',
             ]),
         ]);
 

@@ -1118,6 +1118,8 @@ return [
         'admin.settings.update.env' => 'tools.developer',
         'admin.settings.update.group' => 'settings.site',
         'admin.settings.upload' => 'settings.seo',
+        'admin.settings.upload18.check' => 'settings.videos',
+        'admin.settings.upload18.detect-ip' => 'settings.videos',
         'admin.settings.values' => 'settings.home',
         'admin.spams.index' => 'community.spam',
         'admin.spams.update' => 'community.spam',
