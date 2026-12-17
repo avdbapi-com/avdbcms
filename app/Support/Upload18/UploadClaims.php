@@ -42,8 +42,14 @@ final class UploadClaims
     /** A member may have this many drafts that Upload18 has not listed yet; more just take the normal path. */
     public const MAX_UNVERIFIED_PER_MEMBER = 5;
 
-    /** A draft Upload18 never lists, or never finishes, fails after this many hours. */
+    /**
+     * A draft Upload18 never lists, or never finishes, fails after this many hours of checks that Upload18 answered: the
+     * time of an Upload18 outage does not count (windowUsed(), ADDENDUM A9).
+     */
     public const GIVE_UP_HOURS = 24;
+
+    /** The largest answered_seconds ever written (an unsigned integer column; the window itself ends at 86 400). */
+    private const MAX_WINDOW_SECONDS = 2_000_000_000;
 
     public const CLAIMED = 'claimed';
 
@@ -65,7 +71,12 @@ final class UploadClaims
 
     public const DELETED = 'deleted';
 
+    /** Upload18 reported that it could not process the file (state "failed" / zt 3). */
+    public const FAILED_PROCESSING = 'failed';
+
     private static bool $tableSeen = false;
+
+    private static bool $windowSeen = false;
 
     public function __construct(private readonly Upload18Service $upload18) {}
 
@@ -81,6 +92,24 @@ final class UploadClaims
 
         try {
             return self::$tableSeen = Schema::hasTable('upload18_claims');
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * The give-up window is kept (the answered_seconds column of migration 2026_12_17_000400). Between an update's file
+     * swap and its Finish it is not there yet: windowUsed() then counts nothing, so no draft is failed for its age before
+     * Finish has added the column and given the drafts kept before 1.3.0 their fresh check (ADDENDUM A9).
+     */
+    private static function windowTracked(): bool
+    {
+        if (self::$windowSeen) {
+            return true;
+        }
+
+        try {
+            return self::$windowSeen = self::available() && Schema::hasColumn('upload18_claims', 'answered_seconds');
         } catch (Throwable) {
             return false;
         }
@@ -103,6 +132,26 @@ final class UploadClaims
         }
 
         return Upload18Claim::query()->where('did', $did)->where('user_id', $userId)->exists();
+    }
+
+    /** This member announced this marker (its real did may still be unknown): the upload's limits were checked already. */
+    public static function holdsMarker(int $userId, string $marker): bool
+    {
+        if ($userId < 1 || ! UploadMarker::isValid($marker) || ! self::available()) {
+            return false;
+        }
+
+        return Upload18Claim::query()->where('name_marker', $marker)->where('user_id', $userId)->exists();
+    }
+
+    /** The member's claim for this marker (did or "pending:<marker>"), or null. */
+    public static function markerClaimFor(int $userId, string $marker): ?Upload18Claim
+    {
+        if ($userId < 1 || ! UploadMarker::isValid($marker) || ! self::available()) {
+            return null;
+        }
+
+        return Upload18Claim::query()->where('name_marker', $marker)->where('user_id', $userId)->first();
     }
 
     /** The pending claim of a draft, if it is one. */
@@ -189,14 +238,17 @@ final class UploadClaims
             self::NOT_READY => __('Upload18 has not finished processing this video yet. Please wait and retry.'),
             self::UNAVAILABLE => __('Upload18 status is temporarily unavailable. Please retry finalizing in a moment.'),
             self::TOO_LONG => __('The video duration exceeds the allowed limit.'),
+            self::FAILED_PROCESSING => __('The video host could not process this video. Please upload it again.'),
             default => __('The processing of your video failed.'),
         };
     }
 
     /**
-     * The browser says Upload18 has the whole file: keep a private pending draft for this member and this did.
+     * The browser says Upload18 has the whole file: keep a private pending draft for this member. It carries the real did
+     * (the node's final answer) or, when the node answered "assembling" without one, only the file-name marker; a marker
+     * claim keeps the placeholder did "pending:<marker>" until the server finds the real did by the marker.
      *
-     * @param  array{did: string, vid: string, filename: string, size: int, duration: ?float, duplicate: bool}  $file
+     * @param  array{did: string, vid: string, marker?: string, filename: string, size: int, duration: ?float, duplicate: bool}  $file
      * @return array{saved: bool, claim: ?Upload18Claim, video: ?Video}
      *
      * @throws ClaimRefused
@@ -209,6 +261,12 @@ final class UploadClaims
 
         if (! self::available()) {
             return ['saved' => false, 'claim' => null, 'video' => null];
+        }
+
+        $marker = (string) ($file['marker'] ?? '');
+
+        if ($file['did'] === '' && UploadMarker::isValid($marker)) {
+            return $this->announceMarker($user, $file, $marker);
         }
 
         $did = $file['did'];
@@ -379,9 +437,11 @@ final class UploadClaims
     }
 
     /**
-     * One check of a pending draft with what Upload18 lists for it ($item null: not listed). Used by the scheduler and
-     * by the draft's page. Returns finished, waiting, failed or skipped (someone else finished it meanwhile); $reason
-     * gets the error code when it failed (the draft's page shows UploadClaims::message() of it).
+     * One check of a pending draft with what Upload18 answered for it just now ($item null: Upload18 does not have it).
+     * Used by the scheduler and by the draft's page, only after Upload18 really answered (an outage goes to
+     * waitForUpload18() instead). Returns finished, waiting, failed or skipped (someone else finished it meanwhile);
+     * $reason gets the error code when it failed (the draft's page shows UploadClaims::message() of it). "Not found" and
+     * "never finished" fail only once the draft has used its whole give-up window of answered checks (windowUsed()).
      */
     public function settle(Upload18Claim $claim, ?Upload18Item $item, ?string &$reason = null): string
     {
@@ -399,8 +459,8 @@ final class UploadClaims
             return 'failed';
         }
 
-        $age = $this->ageSeconds($claim);
-        $tooOld = $age >= self::GIVE_UP_HOURS * 3600;
+        $used = $this->windowUsed($claim);
+        $tooOld = $used >= self::GIVE_UP_HOURS * 3600;
 
         if ($item === null) {
             if ($tooOld) {
@@ -409,7 +469,7 @@ final class UploadClaims
                 return 'failed';
             }
 
-            $this->later($claim, self::NOT_FOUND);
+            $this->later($claim, self::NOT_FOUND, $used);
 
             return 'waiting';
         }
@@ -417,6 +477,13 @@ final class UploadClaims
         if (($why = self::mismatch($item, $claim->vid, $claim->file_size, $claim->file_duration)) !== null) {
             // Never attach it. A claim Upload18 had never confirmed was not this member's upload at all: the did is free.
             $this->fail($claim, $reason = $why, $claim->verified_at === null);
+
+            return 'failed';
+        }
+
+        // Upload18 could not process the file (state "failed" / zt 3): fail the draft now with its reason, do not wait.
+        if ($item->failed()) {
+            $this->fail($claim, $reason = self::FAILED_PROCESSING);
 
             return 'failed';
         }
@@ -432,7 +499,7 @@ final class UploadClaims
                 return 'failed';
             }
 
-            $this->later($claim, null);
+            $this->later($claim, null, $used);
 
             return 'waiting';
         }
@@ -471,13 +538,20 @@ final class UploadClaims
         return true;
     }
 
-    /** Upload18 did not answer: check again in two minutes (the give-up clock only counts Upload18's own answers). */
-    public function waitForUpload18(Upload18Claim $claim): void
+    /**
+     * Upload18 did not answer: check again later. The give-up window only counts Upload18's own answers: error
+     * "unavailable" marks this check as an outage, so neither the time up to it nor the time from it to the next answer
+     * is counted (windowUsed()), and answered_seconds is left as it is. $retryAfter, when Upload18 sent a Retry-After on
+     * a 429/503, sets how long to wait (bounded); otherwise two minutes.
+     */
+    public function waitForUpload18(Upload18Claim $claim, ?int $retryAfter = null): void
     {
+        $wait = $retryAfter !== null ? max(30, min(1800, $retryAfter)) : 120;
+
         Upload18Claim::query()->whereKey($claim->getKey())->where('state', Upload18Claim::PENDING)->update([
             'error' => self::UNAVAILABLE,
             'last_checked_at' => now(),
-            'next_check_at' => now()->addMinutes(2),
+            'next_check_at' => now()->addSeconds($wait),
             'updated_at' => now(),
         ]);
     }
@@ -648,6 +722,219 @@ final class UploadClaims
     }
 
     /**
+     * The browser announced a file by its marker only (the node answered "assembling" without a did): keep a pending
+     * draft whose did is the placeholder "pending:<marker>". The server finds the real did later by the marker.
+     *
+     * @param  array{did: string, vid: string, marker?: string, filename: string, size: int, duration: ?float, duplicate: bool}  $file
+     * @return array{saved: bool, claim: ?Upload18Claim, video: ?Video}
+     *
+     * @throws ClaimRefused
+     */
+    private function announceMarker(User $user, array $file, string $marker): array
+    {
+        $existing = self::markerClaimFor((int) $user->getKey(), $marker);
+
+        if ($existing !== null) {
+            return $this->kept($existing);
+        }
+
+        // A marker is a per-file secret, so no other member can hold it; still cap unverifiable drafts per member.
+        if ($this->unverifiedCount($user) >= self::MAX_UNVERIFIED_PER_MEMBER) {
+            return ['saved' => false, 'claim' => null, 'video' => null];
+        }
+
+        $pendingDid = UploadMarker::pendingDid($marker);
+
+        try {
+            [$claim, $video] = DB::transaction(function () use ($user, $file, $marker, $pendingDid): array {
+                $video = self::newVideo((int) $user->getKey(), $pendingDid, $file['filename'], $file['size']);
+                GeneratedThumbnails::addPending($video);
+
+                $claim = Upload18Claim::query()->create([
+                    'did' => $pendingDid,
+                    'user_id' => (int) $user->getKey(),
+                    'video_id' => $video->id,
+                    'vid' => $file['vid'] !== '' ? $file['vid'] : null,
+                    'name_marker' => $marker,
+                    'state' => Upload18Claim::PENDING,
+                    'file_name' => mb_substr($file['filename'], 0, 255),
+                    'file_size' => $file['size'],
+                    'file_duration' => $file['duration'],
+                    'verified_at' => null,
+                    'next_check_at' => now()->addSeconds(30),
+                ]);
+
+                return [$claim, $video];
+            });
+        } catch (UniqueConstraintViolationException) {
+            $existing = self::markerClaimFor((int) $user->getKey(), $marker);
+
+            if ($existing !== null) {
+                return $this->kept($existing);
+            }
+
+            throw new ClaimRefused(self::CLAIMED, 403);
+        }
+
+        return ['saved' => true, 'claim' => $claim, 'video' => $video];
+    }
+
+    /**
+     * Turn a marker claim (did = "pending:<marker>") into a real-did claim once Upload18 lists the file by its marker. The
+     * marker is the member's per-file secret, so a stored name that starts with it proves the upload is theirs: the claim
+     * becomes verified. Returns the (refreshed) claim; unchanged when Upload18 does not list it yet.
+     *
+     * @throws Upload18Unavailable when Upload18 did not answer the search
+     */
+    public function resolveMarker(Upload18Claim $claim): Upload18Claim
+    {
+        $marker = UploadMarker::fromPendingDid($claim->did);
+
+        if ($marker === null) {
+            return $claim; // already a real did
+        }
+
+        $item = $this->upload18->findByMarker($marker);
+
+        if ($item === null || ! Upload18Hosts::isValidId($item->did) || UploadMarker::isPendingDid($item->did)) {
+            return $claim; // not listed yet
+        }
+
+        try {
+            return $this->swapMarkerToDid($claim, $item) ?? $claim->refresh();
+        } catch (UniqueConstraintViolationException) {
+            // A concurrent run already swapped this did in: use whichever claim now holds it.
+            return self::forDid($item->did) ?? $claim->refresh();
+        }
+    }
+
+    private function swapMarkerToDid(Upload18Claim $claim, Upload18Item $item): ?Upload18Claim
+    {
+        $realDid = $item->did;
+
+        return DB::transaction(function () use ($claim, $item, $realDid): ?Upload18Claim {
+            $fresh = Upload18Claim::query()->whereKey($claim->getKey())->lockForUpdate()->first();
+
+            if ($fresh === null || ! UploadMarker::isPendingDid($fresh->did)) {
+                return $fresh; // already resolved
+            }
+
+            $other = Upload18Claim::query()->where('did', $realDid)->lockForUpdate()->first();
+
+            if ($other !== null && (int) $other->getKey() !== (int) $fresh->getKey()) {
+                if ((int) $other->user_id === (int) $fresh->user_id) {
+                    // The same member already holds this did (two announces of one upload): drop the empty marker draft.
+                    $this->discardDraft($fresh);
+                    $fresh->delete();
+
+                    return $other;
+                }
+
+                // The real did belongs to another member: do not take it. Fail this marker claim (keep its placeholder).
+                $video = $fresh->video_id ? Video::withTrashed()->find($fresh->video_id) : null;
+
+                if ($video !== null && blank($video->embed_code)) {
+                    $video->forceFill(['status' => VideoStatus::FAILED, 'upload18_vid' => null])->save();
+                }
+
+                $fresh->forceFill([
+                    'state' => Upload18Claim::FAILED,
+                    'error' => self::CLAIMED,
+                    'next_check_at' => null,
+                    'last_checked_at' => now(),
+                ])->save();
+
+                return $fresh->refresh();
+            }
+
+            // The marker search was answered: a check like any other for the give-up window (answeredNow()).
+            $fresh->forceFill([
+                'did' => $realDid,
+                'vid' => filled($fresh->vid) ? $fresh->vid : ($item->vid !== '' ? $item->vid : null),
+                'verified_at' => $fresh->verified_at ?? now(),
+                'error' => null,
+                'next_check_at' => $item->ready() ? now() : $fresh->next_check_at,
+            ] + $this->answeredNow($fresh))->save();
+
+            if ($fresh->video_id) {
+                Video::withTrashed()->whereKey($fresh->video_id)->whereNull('deleted_at')->update(['upload18_vid' => $realDid]);
+            }
+
+            return $fresh->refresh();
+        });
+    }
+
+    /**
+     * A marker claim Upload18 still does not list by its marker, right after a search Upload18 answered: wait, or fail
+     * "not found" once the draft has used its whole give-up window of answered checks (windowUsed(); an outage never
+     * counts, ADDENDUM A9).
+     */
+    public function markerUnresolved(Upload18Claim $claim): string
+    {
+        $used = $this->windowUsed($claim);
+
+        if ($used >= self::GIVE_UP_HOURS * 3600) {
+            $this->fail($claim, self::NOT_FOUND, true);
+
+            return 'failed';
+        }
+
+        $this->later($claim, self::NOT_FOUND, $used);
+
+        return 'waiting';
+    }
+
+    /**
+     * This server uploaded a file to Upload18 (the server-side fallback, imports): record a verified pending draft so the
+     * scheduler finishes it like any other. With no did yet (the node was assembling) the claim keeps "pending:<marker>".
+     */
+    public static function recordServerUpload(Video $video, ?string $did, string $marker, ?int $size, ?float $duration): void
+    {
+        if (! self::available()) {
+            return;
+        }
+
+        $marker = UploadMarker::isValid($marker) ? $marker : null;
+        $claimDid = ($did !== null && $did !== '') ? $did : ($marker !== null ? UploadMarker::pendingDid($marker) : null);
+
+        if ($claimDid === null || strlen($claimDid) > 120) {
+            return;
+        }
+
+        try {
+            Upload18Claim::query()->insertOrIgnore([
+                'did' => $claimDid,
+                'user_id' => (int) $video->user_id,
+                'video_id' => $video->id,
+                'vid' => null,
+                'name_marker' => $marker,
+                'state' => Upload18Claim::PENDING,
+                'file_name' => $video->original_file_name !== null ? mb_substr((string) $video->original_file_name, 0, 255) : null,
+                'file_size' => $size,
+                'file_duration' => $duration,
+                // This server uploaded the file itself, so the upload is certainly this member's: kept for good.
+                'verified_at' => now(),
+                'next_check_at' => now(),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        } catch (Throwable $e) {
+            Log::warning('Upload18: could not record a server upload claim: '.class_basename($e));
+        }
+    }
+
+    /** Delete the empty private draft of a claim that is being dropped (never one that already has an embed code). */
+    private function discardDraft(Upload18Claim $claim): void
+    {
+        $video = $claim->video_id ? Video::withTrashed()->find($claim->video_id) : null;
+
+        if ($video !== null && blank($video->embed_code)) {
+            $video->thumbnails()->delete();
+            $video->forceDelete();
+        }
+    }
+
+    /**
      * @param  array{did: string, vid: string, filename: string, size: int, duration: ?float, duplicate: bool}  $file
      * @return array{saved: bool, claim: ?Upload18Claim, video: ?Video}
      */
@@ -667,6 +954,7 @@ final class UploadClaims
                     'user_id' => (int) $user->getKey(),
                     'video_id' => $video->id,
                     'vid' => $file['vid'] !== '' ? $file['vid'] : ($confirmed && $item->vid !== '' ? $item->vid : null),
+                    'name_marker' => UploadMarker::isValid($file['marker'] ?? null) ? (string) $file['marker'] : null,
                     'state' => Upload18Claim::PENDING,
                     'file_name' => mb_substr($file['filename'], 0, 255),
                     'file_size' => $file['size'],
@@ -726,8 +1014,12 @@ final class UploadClaims
             ->count();
     }
 
-    /** Not listed or not ready yet: check again soon after the upload, then less often (one Upload18 call a minute at most). */
-    private function later(Upload18Claim $claim, ?string $error): void
+    /**
+     * Not listed or not ready yet, as Upload18 answered just now: check again soon after the upload, then less often (one
+     * Upload18 call a minute at most), and record the check for the give-up window ($used: windowUsed() of this check,
+     * when the caller already has it).
+     */
+    private function later(Upload18Claim $claim, ?string $error, ?int $used = null): void
     {
         $age = $this->ageSeconds($claim);
         $wait = match (true) {
@@ -739,12 +1031,60 @@ final class UploadClaims
         Upload18Claim::query()->whereKey($claim->getKey())->where('state', Upload18Claim::PENDING)->update([
             'attempts' => (int) $claim->attempts + 1,
             'error' => $error,
-            'last_checked_at' => now(),
             'next_check_at' => now()->addSeconds($wait),
             'updated_at' => now(),
-        ]);
+        ] + $this->answeredNow($claim, $used));
     }
 
+    /**
+     * The columns that record a check Upload18 answered now: its time, and the give-up window used up to it (only while
+     * the window column exists, windowTracked()).
+     *
+     * @return array<string, mixed>
+     */
+    private function answeredNow(Upload18Claim $claim, ?int $used = null): array
+    {
+        $changes = ['last_checked_at' => now()];
+
+        if (self::windowTracked()) {
+            $changes['answered_seconds'] = max(0, min(self::MAX_WINDOW_SECONDS, $used ?? $this->windowUsed($claim)));
+        }
+
+        return $changes;
+    }
+
+    /**
+     * How much of the give-up window (GIVE_UP_HOURS) a pending draft has used, counting the check Upload18 has just
+     * answered (ADDENDUM A9). Only the time between two checks that Upload18 both answered counts, the first one measured
+     * from the moment the draft was kept: the stretch around an outage, from the last answered check to the first answer
+     * after it, never does (waitForUpload18() marks such a check with error "unavailable"). So however long Upload18 is
+     * down (no answer, a refusal to wait, an answer without a status), the window is not used up meanwhile, and a draft
+     * fails "not found" only after Upload18 itself said so at the check that fails it. Without Upload18 outages this is
+     * the draft's age, exactly as before. Without the column (an update between its file swap and its Finish) nothing
+     * counts yet (windowTracked()).
+     */
+    private function windowUsed(Upload18Claim $claim): int
+    {
+        if (! self::windowTracked()) {
+            return 0;
+        }
+
+        $used = max(0, (int) $claim->answered_seconds);
+
+        if ($claim->error === self::UNAVAILABLE) {
+            return $used;
+        }
+
+        $since = $claim->last_checked_at ?? $claim->created_at;
+
+        if ($since === null) {
+            return $used;
+        }
+
+        return min(self::MAX_WINDOW_SECONDS, $used + max(0, now()->getTimestamp() - $since->getTimestamp()));
+    }
+
+    /** Seconds since the draft was kept: how often to check it (later()), not when to give up (windowUsed()). */
     private function ageSeconds(Upload18Claim $claim): int
     {
         return $claim->created_at !== null ? max(0, now()->getTimestamp() - $claim->created_at->getTimestamp()) : 0;

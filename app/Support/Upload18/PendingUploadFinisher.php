@@ -2,35 +2,37 @@
 
 namespace App\Support\Upload18;
 
-use App\Data\UploadSettings;
 use App\Models\Upload18Claim;
-use App\Models\Video;
 use App\Services\Upload18Service;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
- * The scheduler's upload18:finish-pending, two tasks of its own (App\Console\Kernel), both started only while there is
- * work:
+ * The scheduler's upload18:finish-pending (App\Console\Kernel), started only while there is work.
  *
- *  - run(), every minute: every pending draft that is due is checked with ONE look at the account's newest videos (one
- *    Upload18 list call per page, at most 3 pages, stopping once all were seen), a few detail calls for drafts that are
- *    no longer among the newest, and the drafts Upload18 finished get their embed code (UploadClaims::settle()). Short
- *    and bounded: no sleeping, no queue (the scheduler's queue worker does not serve the uploads queue), at most
- *    MAX_PER_PASS drafts and $seconds of work.
- *  - thumbnails() (--thumbnails), every minute: one finished draft whose member's browser sent no frames gets server
- *    thumbnails (ffmpeg on the Upload18 stream, else poster cards). That can take minutes (fetching the stream, ffmpeg),
- *    so it never runs inside the minute check: the check of every other draft never waits for it.
+ * run(), every minute: every pending draft that is due is checked. A claim whose real did is known is looked up directly
+ * with GET /uploadstatus?did= (no list scan, no budget of detail calls: each draft gets its own lookup); a marker claim
+ * (the node answered "assembling" without a did) is first resolved by searching Upload18 for its file-name marker, then
+ * settled. Drafts Upload18 finished get their embed code (UploadClaims::settle()); failed ones are failed with Upload18's
+ * reason; a draft Upload18 never lists or never finishes is failed after 24 hours of checks that Upload18 answered.
  *
- * Safe while an update is between its file swap and its Finish (no table: no work) and without a saved key (nothing to
- * ask: not due).
+ * When Upload18 does not answer usefully (no answer, an outage, a rate limit, a refused key), every other lookup of the
+ * pass would only wait for the same answer: that draft and every draft of the pass not checked yet wait for the next
+ * answer (UploadClaims::waitForUpload18(), with Upload18's Retry-After when it sent one), and the pass stops. So an outage
+ * costs one Upload18 call a pass, and it never uses up the 24 hours of any draft due in it (ADDENDUM A9, MEDIA-3), not
+ * only of the few a pass reached before. A fault of the site's own while checking one draft (not an answer of Upload18)
+ * lets that draft wait the same way, so it neither comes first again in every pass nor uses up its 24 hours.
+ * Short and bounded: at most MAX_PER_PASS drafts and $seconds of work, one or two Upload18 calls per draft, no sleeping.
+ *
+ * Server thumbnails from the Upload18 stream are retired in 1.3.0 (the playback hosts are behind Cloudflare challenges and
+ * the HLS URLs are bound to the viewer's IP): thumbnails() does nothing. Browsers still capture their own frames while
+ * uploading, exactly as before.
+ *
+ * Safe while an update is between its file swap and its Finish (no table: no work) and without a saved key (not due).
  */
 final class PendingUploadFinisher
 {
     public const MAX_PER_PASS = 100;
-
-    /** Detail calls (GET /getvideodetail/{vid}) per pass, for drafts that fell out of the newest 150 videos. */
-    public const MAX_DETAIL_CALLS = 3;
 
     public function __construct(
         private readonly Upload18Service $upload18,
@@ -50,10 +52,10 @@ final class PendingUploadFinisher
             ->exists();
     }
 
-    /** True when a finished draft waits for server thumbnails (the thumbnail task's "when"). */
+    /** Server thumbnails from the Upload18 stream are retired in 1.3.0: there is never thumbnail work to do. */
     public static function thumbnailsDue(): bool
     {
-        return UploadClaims::available() && Upload18Claim::query()->where('needs_thumbnails', true)->exists();
+        return false;
     }
 
     /**
@@ -74,55 +76,39 @@ final class PendingUploadFinisher
             ->orderBy('next_check_at')
             ->orderBy('id')
             ->limit(self::MAX_PER_PASS)
-            ->get();
+            ->get()
+            ->values();
 
         $stats['due'] = $due->count();
 
-        if ($due->isEmpty()) {
-            return $stats;
-        }
-
-        try {
-            $items = $this->upload18->findItems($due->pluck('did')->all(), 50, 3);
-        } catch (Upload18Unavailable $e) {
-            $stats['unavailable'] = true;
-            Log::warning('Upload18 pending uploads: '.$e->getMessage().' Checking again in 2 minutes.');
-
-            foreach ($due as $claim) {
-                $this->claims->waitForUpload18($claim);
-            }
-
-            return $stats;
-        }
-
-        $details = 0;
-
-        foreach ($due as $claim) {
+        foreach ($due as $position => $claim) {
             if (microtime(true) >= $deadline) {
                 break;
             }
 
-            $item = $items[$claim->did] ?? null;
-
-            // Not among the newest 150 any more (a busy account, or the scheduler was off for a while): ask Upload18
-            // for that one video by its vid, a few per pass. The answer counts only when it names this did.
-            if ($item === null && filled($claim->vid) && $details < self::MAX_DETAIL_CALLS) {
-                $details++;
-
-                try {
-                    $item = $this->upload18->itemByVid((string) $claim->vid, (string) $claim->did);
-                } catch (Upload18Unavailable) {
-                    $this->claims->waitForUpload18($claim);
+            try {
+                $result = $this->check($claim);
+            } catch (Upload18Unavailable $e) {
+                $err = $e->error();
+                // A site-wide outage — no answer at all, a retryable 5xx / rate limit, or a key/config problem the
+                // owner must fix — would hit every other due claim the same way: defer the whole remaining slice and
+                // stop the pass (one Upload18 call per pass). An error tied to THIS did only (e.g. a validation code, or
+                // a 2xx without a status) must NOT starve the rest: wait just this claim, with a long back-off so it does
+                // not sort first again next pass, and carry on with the others.
+                if ($err === null || $err->isRetryable() || $err->isKeyProblem()) {
+                    $this->waitForUpload18($due->slice($position), $err?->retryAfter);
                     $stats['unavailable'] = true;
 
-                    continue;
+                    break;
                 }
-            }
 
-            try {
-                $result = $this->claims->settle($claim, $item);
+                Log::warning('Upload18 pending upload '.$claim->getKey().' got a per-item error, deferred: '.$err->summary());
+                $this->waitForUpload18([$claim], max(300, (int) ($err->retryAfter ?? 0)));
+
+                continue;
             } catch (Throwable $e) {
                 Log::error('Upload18 pending upload '.$claim->getKey().' could not be checked: '.class_basename($e).': '.$e->getMessage());
+                $this->waitForUpload18([$claim], null);
 
                 continue;
             }
@@ -135,51 +121,52 @@ final class PendingUploadFinisher
         return $stats;
     }
 
-    /** Server thumbnails for one finished draft whose member's browser sent none. Returns how many were stored. */
+    /**
+     * One pending draft's check. A marker claim is resolved to its real did first (by its file-name marker); then the did
+     * is looked up with /uploadstatus and settled. Returns finished / waiting / failed / skipped.
+     *
+     * @throws Upload18Unavailable
+     */
+    private function check(Upload18Claim $claim): string
+    {
+        if ($claim->isMarkerClaim()) {
+            $claim = $this->claims->resolveMarker($claim);
+
+            if ($claim->state !== Upload18Claim::PENDING) {
+                return $claim->state === Upload18Claim::DONE ? 'finished' : 'failed';
+            }
+
+            if ($claim->isMarkerClaim()) {
+                return $this->claims->markerUnresolved($claim);
+            }
+        }
+
+        $status = $this->upload18->uploadStatus((string) $claim->did);
+        $item = $status['found'] ? Upload18Item::fromArray($status) : null;
+
+        return $this->claims->settle($claim, $item);
+    }
+
+    /**
+     * These drafts wait for Upload18's next answer without using up their give-up window (each one on its own, so a
+     * database hiccup on one never keeps the others due).
+     *
+     * @param  iterable<Upload18Claim>  $claims
+     */
+    private function waitForUpload18(iterable $claims, ?int $retryAfter): void
+    {
+        foreach ($claims as $claim) {
+            try {
+                $this->claims->waitForUpload18($claim, $retryAfter);
+            } catch (Throwable $e) {
+                Log::warning('Upload18 pending upload '.$claim->getKey().' could not be set to wait: '.class_basename($e));
+            }
+        }
+    }
+
+    /** Retired in 1.3.0: server thumbnails from the Upload18 stream are no longer possible. Always does nothing. */
     public function thumbnails(): int
     {
-        if (! UploadClaims::available()) {
-            return 0;
-        }
-
-        $claim = Upload18Claim::query()->where('needs_thumbnails', true)->orderBy('id')->first();
-
-        if ($claim === null) {
-            return 0;
-        }
-
-        // Taken off the list first: a capture that fails (or a host without ffmpeg and GD) is not tried every minute,
-        // and a second run started meanwhile takes the next draft.
-        $taken = Upload18Claim::query()
-            ->whereKey($claim->getKey())
-            ->where('needs_thumbnails', true)
-            ->update(['needs_thumbnails' => false, 'updated_at' => now()]);
-
-        if ($taken !== 1) {
-            return 0;
-        }
-
-        $video = $claim->video_id ? Video::query()->find($claim->video_id) : null;
-
-        if ($video === null || blank($video->embed_code) || GeneratedThumbnails::readyCount($video) > 0) {
-            return 0;
-        }
-
-        $settings = UploadSettings::fromConfig();
-
-        try {
-            $images = app(ServerThumbnails::class)->generate($video, $settings->thumbnailCount, $settings->maxThumbnailBytes());
-        } catch (Throwable $e) {
-            Log::warning('Upload18 pending upload '.$claim->getKey().': server thumbnails failed: '.class_basename($e));
-
-            return 0;
-        }
-
-        // The member may have picked a picture while the server worked: theirs stays.
-        if ($images === [] || GeneratedThumbnails::readyCount($video) > 0) {
-            return 0;
-        }
-
-        return count(GeneratedThumbnails::replace($video, $images));
+        return 0;
     }
 }

@@ -16,8 +16,7 @@ use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
- * Lightweight job: polls Upload18's /myvideo endpoint until the video
- * is transcoded (zt=2) and the embed hash (vid) becomes available.
+ * Lightweight job: polls Upload18's /uploadstatus endpoint until the video is ready (its embed hash, vid, is available).
  * No local file I/O — the browser uploaded directly to Upload18.
  */
 class PollUpload18Embed implements ShouldQueue
@@ -47,7 +46,7 @@ class PollUpload18Embed implements ShouldQueue
 
         if ($videoData && !empty($videoData['vid'])) {
             $embedCode = $videoData['vid'];
-            $duration = Upload18Service::durationToSeconds($videoData['duration'] ?? null);
+            $duration = $videoData['duration_seconds'] ?? null;
 
             $this->video->update([
                 'embed_code' => $embedCode,

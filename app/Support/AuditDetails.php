@@ -546,6 +546,10 @@ final class AuditDetails
             }],
             [['update.upload18_key'], '/^The Upload18 key that came with AVDBCMS 1\.2\.0 to 1\.2\.2 no longer works: the site now uses the new shared AVDBCMS key \(Upload \+ Read only\)\. For your own site, create your own key in Upload18 and paste it in Settings > Videos & uploads\.$/u',
                 static fn (): string => __('The Upload18 key that came with AVDBCMS 1.2.0 to 1.2.2 no longer works: the site now uses the new shared AVDBCMS key (Upload + Read only). For your own site, create your own key in Upload18 and paste it in Settings > Videos & uploads.')],
+            // AVDBCMS 1.3.0 (App\Support\Upload18\BundledKey::replaceRetired()): Upload18 binds every key to an IP whitelist,
+            // so a shared key is cleared instead of swapped. The 1.2.3 line above stays for the rows that release wrote.
+            [['update.upload18_key'], '/^The shared Upload18 key that came with AVDBCMS 1\.2\.x no longer works \(Upload18 now requires each site\'s own key with an IP whitelist\)\. Create your own restricted key on upload18\.to and paste it in Settings > Videos & uploads\.$/u',
+                static fn (): string => __('The shared Upload18 key that came with AVDBCMS 1.2.x no longer works (Upload18 now requires each site\'s own key with an IP whitelist). Create your own restricted key on upload18.to and paste it in Settings > Videos & uploads.')],
             [['security.admin_ip_lock.off'], '/^Turned off from the command line: (?<n>\d+) (?:entry|entries) removed\.$/u', static fn (array $m): string => trans_choice(
                 'Turned off from the command line: 1 address removed.|Turned off from the command line: :count addresses removed.', (int) $m['n'])],
             // App\Support\BlockedWordsPass::finish() (R3-069): the counts as values, so no language has to make a verb

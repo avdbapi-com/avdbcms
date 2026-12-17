@@ -17,7 +17,9 @@ use App\Support\AvdbCreatorAvatarFactory;
 use App\Support\AvdbStarterViews;
 use App\Support\ContentSafety;
 use App\Support\DurationParser;
+use App\Support\ImportTombstones;
 use App\Support\RemoteVideoDuration;
+use App\Support\Upload18\Upload18Playback;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Database\QueryException;
@@ -133,6 +135,7 @@ class ImportXvidVideos extends Command
     private ?XvidImportRun $run = null;
     private int $imported = 0;
     private int $skipped = 0;
+    private int $fetchFailures = 0;
     private int $updated = 0;
     private int $failed = 0;
     private int $thumbsDownloaded = 0;
@@ -254,7 +257,9 @@ class ImportXvidVideos extends Command
                 return 0;
             }
 
-            $this->finishRun('finished', 'Import completed successfully.');
+            $this->finishRun('finished', $this->fetchFailures > 0
+                ? "Import finished. {$this->fetchFailures} ".Str::plural('page', $this->fetchFailures)." skipped after repeated API errors."
+                : 'Import completed successfully.');
             $this->write('Import finished successfully.');
             $this->printSummary();
 
@@ -278,6 +283,7 @@ class ImportXvidVideos extends Command
         array $settings
     ): void {
         $apiFilters = $this->resolveApiFilters($settings);
+        $consecutiveFetchFailures = 0;
 
         for ($pageOffset = 0; $pageOffset < $maxPages; $pageOffset++) {
             if ($this->shouldCancel()) {
@@ -301,7 +307,33 @@ class ImportXvidVideos extends Command
             $this->write("Category {$catId} | Fetching page {$page}...");
 
             $data = $this->fetchWithRetry($this->apiBaseUrl, $queryParams);
-            if (! $data || empty($data['list'])) {
+
+            // IMPORTERS-13: tell a failed fetch (null, after fetchWithRetry's 5xx/429 backoff) apart from a genuinely
+            // empty page (a valid answer with no list = the real end of the category). A transient burst of 502s no
+            // longer looks like the end: the page is counted as failed and the run goes on, so pages after the blip are
+            // still imported and the run no longer reports clean success.
+            if ($data === null) {
+                $consecutiveFetchFailures++;
+                $this->fetchFailures++;
+                $this->completedPages++;
+                $this->write("Category {$catId} | Page {$page} could not be fetched after retries; skipping it.");
+                $this->syncRunCounters("Category {$catId} page {$page} failed to fetch");
+
+                if ($consecutiveFetchFailures >= 3) {
+                    $this->write("Category {$catId} | Stopping category after {$consecutiveFetchFailures} consecutive page failures.");
+                    break;
+                }
+
+                if ($delay > 0) {
+                    usleep($delay * 1000);
+                }
+
+                continue;
+            }
+
+            $consecutiveFetchFailures = 0;
+
+            if (empty($data['list'])) {
                 $this->write("Category {$catId} | No more videos returned on page {$page}. Moving to next category.");
                 $this->completedPages += ($maxPages - $pageOffset);
                 $this->syncRunCounters("Completed category {$catId}");
@@ -412,6 +444,13 @@ class ImportXvidVideos extends Command
             return false;
         }
 
+        // IMPORTERS-4: an item an admin deleted for good is never recreated. The tombstone is cleared by "Clean All
+        // XVIDAPI" or `php artisan imports:tombstones forget` when the owner wants it back.
+        if (ImportTombstones::isBlocked(ImportTombstones::SOURCE_XVID, $xvidId)) {
+            $this->skipped++;
+            return false;
+        }
+
         // 1.2.3: the pages and ID chunks leave these out before; every other way into this method is checked here too.
         if ($this->itemIsBlocked($item, $catId)) {
             $this->blocked++;
@@ -443,19 +482,29 @@ class ImportXvidVideos extends Command
                 return false;
             }
 
-            $contentHash = $this->contentHashFromItem($item, $catId);
-            if ($existing->xvid_content_hash !== $contentHash) {
-                $this->updateExistingVideo($existing, $item, $catId, $contentHash, $skipTags);
-                $this->updated++;
-            } else {
-                $this->skipped++;
+            // IMPORTERS-12: wrap the existing-item branch like the create branch below, so one failing row (a Tag
+            // firstOrCreate race on a parallel run, an over-long tag, or "MySQL server has gone away" on the lookup)
+            // is counted as failed and the run continues, instead of aborting the whole run from handle()'s catch.
+            try {
+                $contentHash = $this->contentHashFromItem($item, $catId);
+                if ($existing->xvid_content_hash !== $contentHash) {
+                    $this->updateExistingVideo($existing, $item, $catId, $contentHash, $skipTags);
+                    $this->updated++;
+                } else {
+                    $this->skipped++;
+                }
+            } catch (\Throwable $e) {
+                $this->failed++;
+                $this->write("Failed updating video {$xvidId}: " . Str::limit($e->getMessage(), 120));
             }
 
             return false;
         }
 
         if ($existing && $existing->trashed()) {
-            $existing->forceDelete();
+            // The importer's own cleanup of a trashed row before it recreates the same item must not tombstone it
+            // (IMPORTERS-4): only an admin's force delete does.
+            ImportTombstones::withoutRecording(fn () => $existing->forceDelete());
         }
 
         if ($dryRun) {
@@ -509,7 +558,10 @@ class ImportXvidVideos extends Command
                     'user_id' => $userId,
                     'category_id' => $localCategoryId,
                     'status' => VideoStatus::PUBLIC->value,
-                    'language' => 'en',
+                    // IMPORTERS-3: language-neutral (NULL), not 'en'. The public feeds show a row to the default/fallback
+                    // locale with `language = :locale OR language IS NULL`, so a fixed 'en' hid every XVID import from the
+                    // primary audience on a site whose default language is not English. NULL is visible in every locale.
+                    'language' => null,
                     'published_at' => $publishedAt,
                     'uploaded_at' => $publishedAt,
                     'created_at' => $publishedAt,
@@ -599,6 +651,7 @@ class ImportXvidVideos extends Command
     {
         $this->run = null;
         $this->imported = $this->skipped = $this->updated = $this->failed = 0;
+        $this->fetchFailures = 0;
         $this->thumbsDownloaded = $this->tagsCreated = $this->tagTranslationsCreated = 0;
         $this->tagTranslationLocales = null;
         $this->plannedPages = $this->completedPages = 0;
@@ -857,9 +910,23 @@ class ImportXvidVideos extends Command
         return trim($decoded);
     }
 
+    /**
+     * The embed code to store for a feed item. 1.3.0 stores only the Upload18 id/slug of an Upload18 play link (e.g.
+     * "xvidapi-12345"; Video::embedUrl builds the current playback address and follows Upload18 when it moves its
+     * playback domain). A link is recognised on upload18.to, an old Upload18 domain, a known playback domain or one the
+     * site learned from Upload18 itself; any other link (another provider, or a playback domain the site has not learned
+     * yet) is kept exactly as the feed gave it, and plays once Upload18's own answers teach the site that domain. The
+     * feed never teaches it: only authenticated Upload18 API answers and Upload18's public feed may call
+     * Upload18Playback::remember(), so a wrong or forged import link cannot move the player of every video elsewhere.
+     */
     private function extractEmbedCode(array $item): ?string
     {
-        return RemoteVideoDuration::playableLinkFromAvdbItem($item);
+        $link = RemoteVideoDuration::playableLinkFromAvdbItem($item);
+        if ($link === null) {
+            return null;
+        }
+
+        return Upload18Playback::idFromEmbedCode($link) ?? $link;
     }
 
     private function posterUrlFromItem(array $item): ?string
@@ -1057,10 +1124,15 @@ class ImportXvidVideos extends Command
         foreach ($rawTags as $tagName) {
             $cleaned = $this->cleanXvidText($tagName);
             $slug = Str::slug($cleaned);
-            // 1.2.3: a tag named with a blocked word is never created (an item that has one is skipped before)
-            if (! $slug || strlen($slug) < 2 || ($this->safety ??= ContentSafety::forImports())->blocks($cleaned)) {
+            // 1.2.3: a tag named with a blocked word is never created (an item that has one is skipped before).
+            // IMPORTERS-12: skip a tag whose slug would overflow tags.slug (varchar 120) so one over-long tag on an
+            // updated item does not raise a QueryException that aborts the whole run.
+            if (! $slug || strlen($slug) < 2 || strlen($slug) > 120 || ($this->safety ??= ContentSafety::forImports())->blocks($cleaned)) {
                 continue;
             }
+
+            // tags.name is varchar(100).
+            $cleaned = Str::limit($cleaned, 100, '');
 
             $tag = Tag::firstOrCreate(
                 ['slug' => $slug],
@@ -1082,31 +1154,94 @@ class ImportXvidVideos extends Command
     private function downloadThumbnail(Video $video, string $url): void
     {
         try {
-            $response = Http::timeout(12)->withOptions(['verify' => false])->get($url);
-            if (! $response->successful()) {
+            // SECURITY-7: a feed-named poster is fetched with TLS verification ON and only from a public internet
+            // address (no 127.0.0.1 / 169.254.169.254 SSRF), with the body size bounded.
+            $body = $this->fetchFeedImage($url);
+            if ($body === null) {
                 return;
             }
 
-            $body = $response->body();
-            if (strlen($body) < 100) {
+            // IMPORTERS-8: only a real picture is stored (an HTML/script body never is), and a usable thumbnail row is
+            // written — file + is_active + the real ThumbnailStatus::GENERATED, not the non-existent ...::COMPLETED that
+            // threw \Error after Storage::put and left an orphan file with no row. The thumbnails table has no 'name'
+            // column, and the thumbnail relation needs is_active = true.
+            $info = @getimagesizefromstring($body);
+            if (! is_array($info) || ! in_array($info[2] ?? null, [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP, IMAGETYPE_GIF], true)
+                || (int) ($info[0] ?? 0) < 1 || (int) ($info[1] ?? 0) < 1) {
                 return;
             }
 
             $filename = 'xvid_' . $video->xvid_id . '_' . Str::random(8) . '.jpg';
             $path = Video::THUMBNAIL_FOLDER . '/' . $filename;
 
-            Storage::put($path, $body);
+            Storage::disk('local')->put($path, $body);
 
-            Thumbnail::create([
-                'video_id' => $video->id,
-                'name' => $filename,
-                'status' => ThumbnailStatus::COMPLETED->value,
-            ]);
+            try {
+                Thumbnail::create([
+                    'video_id' => $video->id,
+                    'file' => $filename,
+                    'is_active' => true,
+                    'status' => ThumbnailStatus::GENERATED->value,
+                ]);
+            } catch (\Throwable $e) {
+                // No orphan file if the row cannot be written.
+                Storage::disk('local')->delete($path);
+
+                return;
+            }
 
             $this->thumbsDownloaded++;
         } catch (\Throwable $e) {
             // Non-critical, fallback to remote poster_url
         }
+    }
+
+    /**
+     * Fetch a feed-named image (poster/thumbnail) safely (SECURITY-7): only an http or https URL on a public internet address
+     * is fetched, with TLS verification on (the Guzzle default), redirects followed only to public addresses and pinned
+     * to the checked address (App\Support\OutboundUrl), and the body read in bounds so a hostile or on-path server
+     * cannot exhaust memory. Returns the body bytes, or null when the address is not public, the request fails, or the
+     * body is empty or larger than the cap.
+     */
+    private function fetchFeedImage(string $url): ?string
+    {
+        $url = trim($url);
+        if ($url === '' || ! OutboundUrl::isPublic($url)) {
+            return null;
+        }
+
+        $maxBytes = 10 * 1024 * 1024;
+
+        // SECURITY-7: use the curl handler (do NOT pass 'stream' => true, which forces Guzzle's stream handler
+        // and drops every curl option, so OutboundUrl's CURLOPT_RESOLVE pin would be lost and a DNS rebind
+        // could reach a private host after isPublic()). The body is bounded by CURLOPT_MAXFILESIZE (declared
+        // size) and a progress callback that aborts a chunked body once it passes the cap.
+        $options = OutboundUrl::options($url);
+        $options['curl'] = ($options['curl'] ?? []) + [CURLOPT_MAXFILESIZE => $maxBytes];
+
+        try {
+            $response = Http::timeout(12)
+                ->connectTimeout(8)
+                ->withHeaders(['Accept' => 'image/*'])
+                ->withOptions($options + [
+                    'progress' => static function ($downloadTotal, $downloadedBytes) use ($maxBytes): void {
+                        if (is_int($downloadedBytes) && $downloadedBytes > $maxBytes) {
+                            throw new \RuntimeException('feed image exceeds the size cap');
+                        }
+                    },
+                ])
+                ->get($url);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        if (! $response->successful()) {
+            return null;
+        }
+
+        $body = (string) $response->body();
+
+        return $body !== '' && strlen($body) <= $maxBytes ? $body : null;
     }
 
     private function contentHashFromItem(array $item, int $catId): string
@@ -1168,17 +1303,61 @@ class ImportXvidVideos extends Command
                     if (is_array($json) && isset($json['code'])) {
                         return $json;
                     }
+                    // A 2xx without the expected JSON shape (some providers answer a transient error with HTTP 200):
+                    // retry rather than treating it as a usable — or empty — page (IMPORTERS-13).
+                } elseif (! $this->statusIsRetryable($response->status())) {
+                    // A permanent HTTP error (400/401/404 ...): retrying will not help.
+                    $this->write("API request returned HTTP {$response->status()}.");
+
+                    return null;
                 }
+
+                if ($attempt >= $maxRetries) {
+                    $this->write("API request did not return usable data after {$attempt} attempts (last HTTP {$response->status()}).");
+
+                    return null;
+                }
+
+                // Retryable: 408/425/429/5xx or an unexpected 2xx body. Back off, honouring Retry-After when given.
+                $this->sleepForRetry($attempt, $response->header('Retry-After'));
             } catch (\Throwable $e) {
                 if ($attempt >= $maxRetries) {
                     $this->write("API request failed after {$attempt} attempts: " . $e->getMessage());
                     return null;
                 }
-                usleep(500000 * $attempt);
+                $this->sleepForRetry($attempt, null);
             }
         }
 
         return null;
+    }
+
+    /** 408 Request Timeout, 425 Too Early, 429 Too Many Requests, and any 5xx are worth retrying. */
+    private function statusIsRetryable(int $status): bool
+    {
+        return in_array($status, [408, 425, 429], true) || $status >= 500;
+    }
+
+    /** Sleep before the next retry: the server's Retry-After (seconds or an HTTP date, capped at 30s) when given, else a
+     *  short growing backoff. */
+    private function sleepForRetry(int $attempt, ?string $retryAfter): void
+    {
+        $seconds = 0;
+        $retryAfter = trim((string) $retryAfter);
+
+        if ($retryAfter !== '') {
+            if (ctype_digit($retryAfter)) {
+                $seconds = (int) $retryAfter;
+            } else {
+                $timestamp = strtotime($retryAfter);
+                if ($timestamp !== false) {
+                    $seconds = max(0, $timestamp - time());
+                }
+            }
+        }
+
+        $seconds = $seconds > 0 ? min(30, $seconds) : min(10, max(1, $attempt));
+        sleep($seconds);
     }
 
     private function configureTimeline(

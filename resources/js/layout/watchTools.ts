@@ -1827,16 +1827,11 @@
             // A frame keeps its WindowProxy while navigating. Ignore queued
             // messages from its old document until the current source loads.
             if (!avdPipReady) return;
-            try {
-                var frameSource = avdPipFrameSource();
-                if (!frameSource) return;
-                var frameOrigin = frameSource.origin;
-                var approvedProviderOrigins = [
-                    'https://upload18.org', 'https://upload18.net', 'https://upload18.com',
-                    'https://upload18.cc', 'https://helvid.com', 'https://321watch.workers.dev'
-                ];
-                if (e.origin !== frameOrigin && approvedProviderOrigins.indexOf(e.origin) === -1) return;
-            } catch (originError) { return; }
+            // The message is already known to come from the player iframe's own window (e.source ===
+            // avdPipFrame.contentWindow, checked at the top), which is origin-independent: Upload18's playback
+            // domain rotates and redirects to per-session hosts (e.g. *.playfree.cyou), so the sender's origin
+            // cannot be matched against a fixed list. helvid.com and 321watch.workers.dev keep a stable origin
+            // and are covered by the same window-identity check. The payload only toggles PiP / playback-active UI.
             try {
                 var data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
                 var evt = (data.event || data.type || (data.name ? data.name : '')).toString().toLowerCase();

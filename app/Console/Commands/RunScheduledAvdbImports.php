@@ -108,7 +108,7 @@ class RunScheduledAvdbImports extends Command
     private function markStaleActiveRuns(): void
     {
         AvdbImportRun::query()
-            ->whereIn('status', ['starting', 'running'])
+            ->whereIn('status', ['starting', 'running', 'queued'])
             ->where('cancel_requested', false)
             ->orderBy('id')
             ->each(function (AvdbImportRun $run): void {

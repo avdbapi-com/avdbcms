@@ -53,7 +53,7 @@ class AdminSettingsSearchTest extends TestCase
         $this->assertSame('advanced', config('admin_settings.pages')['settings.videos']['cards']['upload18']['level']);
         // Every owner sees the card now: it says how to make a key of their own, not "only change these with support".
         // (1.2.3 round 1, R1-153: the menu path holds Upload18's screen names only, the steps on it follow in words.)
-        $this->assertStringContainsString(e('make your own key: open upload18.org > API > Keys & security > Restricted keys, tick Upload and Read, click Create key and paste the key here.'), $html);
+        $this->assertStringContainsString(e('Member uploads go through your own Upload18 account. On upload18.to > API > Keys & security > Restricted keys, make a key with Upload and Read, add this server\'s public IP to the key\'s whitelist (1 to 5 addresses), then paste the key here. Upload18 no longer accepts a master key or the old shared key.'), $html);
         $this->assertStringNotContainsString('Only change these with Upload18 support', $html);
     }
 

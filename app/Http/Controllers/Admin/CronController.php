@@ -355,6 +355,8 @@ class CronController
     private const TASK_DESCRIPTIONS = [
         'video:published' => 'Tells subscribers when a scheduled video becomes public',
         'upload18:finish-pending' => 'Finishes member uploads that Upload18 completed after the upload page was closed',
+        'upload18:refresh-play-host' => 'Checks which address Upload18 now uses to play videos, so they keep playing',
+        'upload18:normalize-embed-codes' => 'After the update to 1.3.0, keeps only the Upload18 video id of older videos instead of their full player address, a little at a time',
         'premium:trial_end' => 'E-mails members whose free trial ends soon (days before the end: :days)',
         'premium:card_expiration' => 'E-mails members whose card expires at the end of the month',
         'users:delete-unconfirmed' => 'Removes new accounts whose e-mail address was never confirmed in time',

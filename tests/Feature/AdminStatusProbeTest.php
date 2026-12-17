@@ -149,6 +149,13 @@ class AdminStatusProbeTest extends TestCase
             'detail' => 'Daily imports and clean-ups will not start until this is fixed.', 'data' => ['tasks' => [], 'count' => 0],
             'action' => ['label' => 'How to fix', 'url' => route('admin.cron.index')], 'checked_at' => now()->toIso8601String(), 'ms' => 1,
         ], 300);
+        // AVDBCMS 1.3.0 added Home's 'upload18' probe (asked whenever the site takes uploads, which it does by default);
+        // cache it too so nothing on the page waits. With no key the probe makes no HTTP call, but an explicit cached
+        // answer keeps this deterministic and adds no finding of its own.
+        Cache::put('admin.status.upload18.en', [
+            'ok' => true, 'probe' => 'upload18', 'status' => 'ok', 'label' => 'Upload18 is reachable',
+            'detail' => null, 'data' => [], 'action' => null, 'checked_at' => now()->toIso8601String(), 'ms' => 1,
+        ], 300);
 
         $this->actingAs($admin)
             ->get(route('admin.storage.index'))

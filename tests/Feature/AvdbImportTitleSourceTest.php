@@ -2,19 +2,35 @@
 
 namespace Tests\Feature;
 
+use App\Console\Commands\SyncAvdbDurations;
 use App\Jobs\SyncAvdbDurationBatch;
 use App\Models\User;
 use App\Models\Video;
 use App\Support\AvdbCreatorAvatarFactory;
 use App\Support\RemoteVideoDuration;
+use App\Support\Upload18\Upload18Hosts;
+use App\Support\Upload18\Upload18Playback;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use ReflectionClassConstant;
 use Tests\TestCase;
 
+/**
+ * The AVDBAPI importer: titles (the API name, or movie_code), translations, starter views, creator channels and durations.
+ *
+ * AVDBCMS 1.3.0: a duration comes from the feed's own fields only (App\Support\RemoteVideoDuration). Up to 1.2.3 the
+ * duration sync fetched the Upload18 player page and its HLS playlist to add up the segment times; upload18.to answers
+ * non-browser clients with a Cloudflare challenge and binds its HLS to the viewer's IP, so 1.3.0 retired that lookup: no
+ * importer, sync or queue job ever asks Upload18 or its playback domain anything, and a video whose feed item has no
+ * running time keeps an empty duration (re-checked against the feed, at most MAX_FAILED_ATTEMPTS times: IMPORTERS-9).
+ * A feed's Upload18 play address is stored as its id, and a feed never teaches the site Upload18's playback domain
+ * (ADDENDUM A3).
+ */
 class AvdbImportTitleSourceTest extends TestCase
 {
     use RefreshDatabase;
@@ -91,7 +107,7 @@ class AvdbImportTitleSourceTest extends TestCase
                         'episodes' => [
                             'server_data' => [
                                 'Full' => [
-                                    'link_embed' => 'https://upload18.org/play/index/category-duration',
+                                    'link_embed' => 'https://playrandom.click/play/index/category-duration',
                                 ],
                             ],
                         ],
@@ -113,7 +129,9 @@ class AvdbImportTitleSourceTest extends TestCase
         $video = Video::where('avdb_id', 79643)->firstOrFail();
 
         $this->assertNull($video->getRawOriginal('duration'));
-        Http::assertNotSent(fn ($request) => str_contains((string) $request->url(), 'upload18.org'));
+        // ADDENDUM A3: the feed's Upload18 play address is stored as its id (the player address is made when the page is)
+        $this->assertSame('category-duration', $video->embed_code);
+        $this->assertUpload18NeverAsked();
     }
 
     public function test_avdb_import_completion_queues_duration_backfill_jobs(): void
@@ -134,7 +152,7 @@ class AvdbImportTitleSourceTest extends TestCase
                             'episodes' => [
                                 'server_data' => [
                                     'Full' => [
-                                        'link_embed' => 'https://upload18.org/play/index/import-auto-duration',
+                                        'link_embed' => 'https://playrandom.click/play/index/import-auto-duration',
                                     ],
                                 ],
                             ],
@@ -154,11 +172,11 @@ class AvdbImportTitleSourceTest extends TestCase
             ])->assertExitCode(0);
 
             Queue::assertPushed(SyncAvdbDurationBatch::class);
-            Http::assertNotSent(fn ($request) => str_contains((string) $request->url(), 'upload18.org'));
+            $this->assertUpload18NeverAsked();
         });
     }
 
-    public function test_avdb_duration_sync_falls_back_to_upload18_playlist_duration(): void
+    public function test_avdb_duration_sync_reads_the_feed_duration_and_never_asks_the_upload18_player(): void
     {
         User::factory()->create(['id' => 1]);
         $video = Video::factory()->create([
@@ -167,41 +185,52 @@ class AvdbImportTitleSourceTest extends TestCase
             'duration' => 0,
         ]);
 
-        Http::fake(function ($request) {
-            $url = (string) $request->url();
-
-            if (str_contains($url, 'avdbapi.com')) {
-                return Http::response([
-                    'list' => [$this->avdbItem([
-                        'time' => '',
-                        'episodes' => [
-                            'server_data' => [
-                                'Full' => [
-                                    'link_embed' => 'https://upload18.org/play/index/pkpd-418',
-                                ],
-                            ],
-                        ],
-                    ])],
-                ], 200);
-            }
-
-            if ($url === 'https://upload18.org/play/index/pkpd-418') {
-                return Http::response('<script>window.PLAYER_CONFIG = { m3u8: "/play/token_hash?hash=test" };</script>', 200);
-            }
-
-            if (str_contains($url, '/play/token_hash')) {
-                return Http::response("#EXTM3U\n#EXTINF:60.000,\nseg-1.ts\n#EXTINF:2.800,\nseg-2.ts\n", 200);
-            }
-
-            return Http::response('', 404);
-        });
+        $this->fakeAvdbDetail(fn (int $id): array => [
+            'time' => '00:01:03',
+            'episodes' => ['server_data' => ['Full' => ['link_embed' => 'https://playrandom.click/play/index/pkpd-418']]],
+        ]);
 
         $this->artisan('avdb:sync-durations', [
             '--limit' => '1',
             '--chunk' => '1',
         ])->assertExitCode(0);
 
-        $this->assertSame(63, (int) $video->refresh()->getRawOriginal('duration'));
+        $video->refresh();
+        $this->assertSame(63, (int) $video->getRawOriginal('duration'));
+        $this->assertSame(0, (int) $video->getRawOriginal('avdb_duration_sync_failed_count'));
+        $this->assertSame([79643], $this->askedAvdbIds());
+        $this->assertUpload18NeverAsked();
+    }
+
+    /**
+     * 1.2.3 fetched the Upload18 player page and its HLS playlist for a feed item without a running time and added up the
+     * segment times. 1.3.0 never does: the duration stays empty, and the attempt is noted so the retry window throttles
+     * the next check of the feed.
+     */
+    public function test_avdb_duration_sync_leaves_a_duration_the_feed_does_not_give_empty(): void
+    {
+        User::factory()->create(['id' => 1]);
+        $video = Video::factory()->create([
+            'user_id' => 1,
+            'avdb_id' => 79643,
+            'duration' => 0,
+        ]);
+
+        $this->fakeAvdbDetail(fn (int $id): array => [
+            'time' => '',
+            'episodes' => ['server_data' => ['Full' => ['link_embed' => 'https://playrandom.click/play/index/pkpd-418']]],
+        ]);
+
+        $this->artisan('avdb:sync-durations', [
+            '--limit' => '1',
+            '--chunk' => '1',
+        ])->expectsOutputToContain('1 could not resolve a duration')->assertExitCode(0);
+
+        $video->refresh();
+        $this->assertSame(0, (int) $video->getRawOriginal('duration'), 'no duration is made up');
+        $this->assertNotNull($video->getRawOriginal('avdb_duration_sync_attempted_at'), 'the attempt is noted');
+        $this->assertSame(1, (int) $video->getRawOriginal('avdb_duration_sync_failed_count'));
+        $this->assertUpload18NeverAsked();
     }
 
     public function test_avdb_duration_sync_fills_normal_backlog_after_priority_ids(): void
@@ -242,22 +271,33 @@ class AvdbImportTitleSourceTest extends TestCase
         $this->assertSame(3723, (int) $backlogVideo->refresh()->getRawOriginal('duration'));
     }
 
-    public function test_avdb_duration_sync_does_not_cache_remote_null_result(): void
+    /**
+     * The 1.2.3 lookup (player page, HLS playlist, a cache of its answers) is gone: the methods other code calls keep their
+     * signatures but read the feed item's own fields only and never make a request, whatever their $allowRemote says.
+     */
+    public function test_remote_video_duration_reads_feed_fields_only_and_makes_no_request(): void
     {
-        $link = 'https://upload18.org/play/index/retry-null-duration';
-        $cache = new \ReflectionProperty(RemoteVideoDuration::class, 'cache');
-        $cached = $cache->getValue();
-        unset($cached[$link]);
-        $cache->setValue(null, $cached);
-
-        Http::fake(fn () => Http::response('', 503));
+        Http::preventStrayRequests();
+        Http::fake();
+        $link = 'https://playrandom.click/play/index/retired-lookup';
+        $item = fn (string $time): array => ['id' => 79643, 'time' => $time, 'episodes' => ['server_data' => ['Full' => ['link_embed' => $link]]]];
 
         $this->assertNull(RemoteVideoDuration::fromPlayableLink($link));
+        $this->assertNull(RemoteVideoDuration::fromPlayableLink('https://upload18.org/play/index/retry-null-duration'));
+        $this->assertSame([7 => null, 8 => null], RemoteVideoDuration::fromPlayableLinks([7 => $link, 8 => 'https://upload18.org/play/index/x']));
+        $this->assertSame(63, RemoteVideoDuration::fromAvdbItem($item('00:01:03')));
+        $this->assertNull(RemoteVideoDuration::fromAvdbItem($item(''), true), 'no feed duration: none, also when a remote lookup is allowed');
+        $this->assertSame(95, RemoteVideoDuration::fromDurationFields(['time' => '', 'duration' => '95']));
+        $this->assertSame([79643 => 3723, 79644 => null], RemoteVideoDuration::fromAvdbItems([
+            ['id' => 79643, 'time' => '01:02:03'],
+            ['id' => 79644, 'time' => '', 'episodes' => ['server_data' => ['Full' => ['link_embed' => $link]]]],
+        ], true));
+        $this->assertSame($link, RemoteVideoDuration::playableLinkFromAvdbItem(['episodes' => ['server_data' => ['Full' => ['link_embed' => '<iframe src="'.$link.'" allowfullscreen></iframe>']]]]));
 
-        $this->assertArrayNotHasKey($link, $cache->getValue());
+        Http::assertNothingSent();
     }
 
-    public function test_avdb_duration_sync_pauses_remote_lookup_after_repeated_failures(): void
+    public function test_avdb_duration_sync_notes_every_video_the_feed_has_no_duration_for_and_never_asks_upload18(): void
     {
         User::factory()->create(['id' => 1]);
         foreach (range(1, 4) as $offset) {
@@ -269,30 +309,10 @@ class AvdbImportTitleSourceTest extends TestCase
             ]);
         }
 
-        Http::fake(function ($request) {
-            $url = (string) $request->url();
-            if (str_contains($url, 'avdbapi.com')) {
-                parse_str(parse_url($url, PHP_URL_QUERY) ?: '', $query);
-                $ids = array_filter(array_map('intval', explode(',', (string) ($query['ids'] ?? ''))));
-
-                return Http::response([
-                    'list' => array_map(
-                        fn (int $id): array => $this->avdbItem([
-                            'id' => $id,
-                            'time' => '',
-                            'episodes' => [
-                                'server_data' => [
-                                    'Full' => ['link_embed' => "https://upload18.org/play/index/fail-{$id}"],
-                                ],
-                            ],
-                        ]),
-                        $ids
-                    ),
-                ], 200);
-            }
-
-            return Http::response('', 404);
-        });
+        $this->fakeAvdbDetail(fn (int $id): array => [
+            'time' => '',
+            'episodes' => ['server_data' => ['Full' => ['link_embed' => "https://playrandom.click/play/index/fail-{$id}"]]],
+        ]);
 
         $this->artisan('avdb:sync-durations', [
             '--limit' => '4',
@@ -300,10 +320,48 @@ class AvdbImportTitleSourceTest extends TestCase
         ])->assertExitCode(0);
 
         $this->assertSame(4, Video::whereNotNull('avdb_duration_sync_attempted_at')->count());
-        $upload18Requests = collect(Http::recorded())
-            ->filter(fn (array $record): bool => str_contains((string) $record[0]->url(), 'upload18.org'))
-            ->count();
-        $this->assertSame(4, $upload18Requests);
+        $this->assertSame(4, Video::where('avdb_duration_sync_failed_count', 1)->count());
+        $this->assertSame([91001, 91002, 91003, 91004], $this->askedAvdbIds(), 'one feed request for the four');
+        // 1.2.3 asked Upload18 once per video (4 requests) before it paused the lookup
+        $this->assertUpload18NeverAsked();
+    }
+
+    /**
+     * IMPORTERS-9: a video the feed never has a running time for is re-checked at most MAX_FAILED_ATTEMPTS times. Without
+     * the cap, the --watch-retries loop asked the provider for it every retry window forever and never settled.
+     */
+    public function test_avdb_duration_sync_stops_rechecking_a_video_the_feed_never_has_a_duration_for(): void
+    {
+        $cap = (int) (new ReflectionClassConstant(SyncAvdbDurations::class, 'MAX_FAILED_ATTEMPTS'))->getValue();
+        $this->assertGreaterThan(1, $cap);
+        User::factory()->create(['id' => 1]);
+        $lastTry = Video::factory()->create(['user_id' => 1, 'avdb_id' => 92001, 'duration' => null, 'published_at' => now()]);
+        $givenUp = Video::factory()->create(['user_id' => 1, 'avdb_id' => 92002, 'duration' => null, 'published_at' => now()->subMinute()]);
+        DB::table('videos')->where('id', $lastTry->id)->update(['avdb_duration_sync_failed_count' => $cap - 1, 'avdb_duration_sync_attempted_at' => null]);
+        DB::table('videos')->where('id', $givenUp->id)->update(['avdb_duration_sync_failed_count' => $cap, 'avdb_duration_sync_attempted_at' => null]);
+
+        $this->fakeAvdbDetail(fn (int $id): array => ['time' => '', 'episodes' => ['server_data' => 'no-duration-'.$id]]);
+
+        $this->artisan('avdb:sync-durations', ['--limit' => '10', '--chunk' => '10'])->assertExitCode(0);
+
+        $this->assertSame([92001], $this->askedAvdbIds(), 'the video at the cap is not asked for again');
+        $this->assertSame($cap, (int) DB::table('videos')->where('id', $lastTry->id)->value('avdb_duration_sync_failed_count'));
+        $this->assertNull(DB::table('videos')->where('id', $givenUp->id)->value('avdb_duration_sync_attempted_at'));
+        $this->assertSame($cap, (int) DB::table('videos')->where('id', $givenUp->id)->value('avdb_duration_sync_failed_count'));
+
+        // both are at the cap now: a run that watches for retries settles at once instead of waiting on them forever
+        $this->artisan('avdb:sync-durations', [
+            '--until-empty' => true,
+            '--watch-retries' => true,
+            '--retry-minutes' => '0',
+            '--sleep' => '0',
+            '--max-runtime' => '3',
+        ])->expectsOutputToContain('AVDB duration sync caught up.')
+            ->doesntExpectOutputToContain('waiting to retry')
+            ->assertExitCode(0);
+
+        $this->assertSame([92001], $this->askedAvdbIds(), 'and the feed is not asked again');
+        $this->assertUpload18NeverAsked();
     }
 
     public function test_avdb_duration_scheduler_queues_laravel_jobs_without_remote_http(): void
@@ -392,47 +450,75 @@ class AvdbImportTitleSourceTest extends TestCase
         });
     }
 
-    public function test_avdb_duration_queue_job_falls_back_to_upload18_playlist_duration(): void
+    public function test_avdb_duration_queue_job_uses_the_feed_duration_only(): void
     {
         User::factory()->create(['id' => 1]);
-        $video = Video::factory()->create([
+        $untimed = Video::factory()->create([
             'user_id' => 1,
             'avdb_id' => 79643,
             'duration' => 0,
         ]);
+        $timed = Video::factory()->create([
+            'user_id' => 1,
+            'avdb_id' => 79644,
+            'duration' => 0,
+        ]);
 
-        Http::fake(function ($request) {
-            $url = (string) $request->url();
+        $this->fakeAvdbDetail(fn (int $id): array => [
+            'time' => $id === 79644 ? '00:00:44' : '',
+            'episodes' => ['server_data' => ['Full' => ['link_embed' => "https://playrandom.click/play/index/queued-{$id}"]]],
+        ]);
 
-            if (str_contains($url, 'avdbapi.com')) {
-                return Http::response([
-                    'list' => [$this->avdbItem([
-                        'time' => '',
-                        'episodes' => [
-                            'server_data' => [
-                                'Full' => [
-                                    'link_embed' => 'https://upload18.org/play/index/queued-duration',
-                                ],
-                            ],
-                        ],
-                    ])],
-                ], 200);
-            }
+        (new SyncAvdbDurationBatch([$untimed->id, $timed->id]))->handle();
 
-            if ($url === 'https://upload18.org/play/index/queued-duration') {
-                return Http::response('<script>window.PLAYER_CONFIG = { m3u8: "/play/token_hash?hash=queued" };</script>', 200);
-            }
+        $this->assertSame(44, (int) $timed->refresh()->getRawOriginal('duration'));
+        $this->assertSame(0, (int) $untimed->refresh()->getRawOriginal('duration'), 'no feed duration: left empty, the player is not asked');
+        $this->assertSame([79643, 79644], $this->askedAvdbIds());
+        $this->assertUpload18NeverAsked();
+    }
 
-            if (str_contains($url, '/play/token_hash')) {
-                return Http::response("#EXTM3U\n#EXTINF:40.000,\nseg-1.ts\n#EXTINF:4.400,\nseg-2.ts\n", 200);
-            }
+    /**
+     * ADDENDUM A3: an import feed's links are only recognised. A play address on a domain Upload18 played on is stored as
+     * its id; one on a domain the site has not learned from Upload18 itself is stored as the feed gave it and plays
+     * nothing until Upload18's own answers name that domain. The feed never moves the player of every video elsewhere.
+     */
+    public function test_avdb_import_stores_upload18_ids_and_never_learns_a_playback_domain_from_the_feed(): void
+    {
+        User::factory()->create(['id' => 1]);
+        $links = [
+            79643 => 'https://upload18.org/play/index/old-domain-1',
+            79644 => 'https://playrandom.click/play/index/known-2',
+            79645 => 'https://forged-play.example/play/index/forged-3',
+            79646 => 'https://helvid.com/e/other-provider-4',
+        ];
+        $this->fakeAvdbDetail(fn (int $id): array => [
+            'name' => 'Feed link test '.$id,
+            'slug' => 'feed-link-test-'.$id,
+            'movie_code' => 'FLT-'.$id,
+            'episodes' => ['server_data' => ['Full' => ['link_embed' => $links[$id] ?? '']]],
+        ]);
 
-            return Http::response('', 404);
-        });
+        $this->artisan('avdb:import', [
+            '--ids' => implode(',', array_keys($links)),
+            '--skip-thumbs' => true,
+            '--skip-tags' => true,
+            '--creator-assignment' => '0',
+        ])->assertExitCode(0);
 
-        (new SyncAvdbDurationBatch([$video->id]))->handle();
+        $stored = Video::query()->whereIn('avdb_id', array_keys($links))->pluck('embed_code', 'avdb_id')->all();
+        $this->assertSame('old-domain-1', $stored[79643]);
+        $this->assertSame('known-2', $stored[79644]);
+        $this->assertSame('https://forged-play.example/play/index/forged-3', $stored[79645], 'an unknown domain is kept as the feed gave it');
+        $this->assertSame('https://helvid.com/e/other-provider-4', $stored[79646], 'another provider is kept as it is');
 
-        $this->assertSame(44, (int) $video->refresh()->getRawOriginal('duration'));
+        // the site's playback domain is untouched by the feed
+        $this->assertSame(Upload18Hosts::DEFAULT_PLAY_HOST, Upload18Playback::host());
+        $this->assertSame([], Upload18Playback::seenHosts());
+
+        $forged = Video::query()->where('avdb_id', 79645)->firstOrFail();
+        $this->assertNull($forged->embed_url, 'a forged domain plays nothing');
+        $this->assertSame('https://playrandom.click/play/index/old-domain-1', Video::query()->where('avdb_id', 79643)->firstOrFail()->embed_url);
+        $this->assertUpload18NeverAsked(['forged-play.example', 'helvid.com']);
     }
 
     public function test_avdb_import_can_use_movie_code_as_base_and_localized_title(): void
@@ -775,6 +861,76 @@ class AvdbImportTitleSourceTest extends TestCase
         ])->assertExitCode(0);
 
         $this->assertSame((int) $manualOwner->id, (int) $video->refresh()->user_id);
+    }
+
+    /**
+     * The AVDB detail API (avdbapi.com, ac=detail&ids=…): one item per asked id, avdbItem() with $overrides($id) on top.
+     * Any other address answers 404 and is recorded, so assertUpload18NeverAsked() sees it.
+     *
+     * @param  callable(int): array<string, mixed>  $overrides
+     */
+    private function fakeAvdbDetail(callable $overrides): void
+    {
+        Http::fake(function (HttpRequest $request) use ($overrides) {
+            $url = $request->url();
+
+            if (! str_contains($url, 'avdbapi.com')) {
+                return Http::response('', 404);
+            }
+
+            parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+            $ids = array_values(array_filter(array_map('intval', explode(',', (string) ($query['ids'] ?? '')))));
+
+            return Http::response([
+                'code' => 1,
+                'total' => count($ids),
+                'pagecount' => 1,
+                'list' => array_map(fn (int $id): array => array_merge($this->avdbItem(['id' => $id]), $overrides($id)), $ids),
+            ], 200);
+        });
+    }
+
+    /** @return list<int> every AVDB id the AVDB API was asked for, sorted */
+    private function askedAvdbIds(): array
+    {
+        $ids = [];
+
+        foreach (Http::recorded() as [$request]) {
+            if (! str_contains($request->url(), 'avdbapi.com')) {
+                continue;
+            }
+
+            parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
+
+            foreach (array_filter(array_map('intval', explode(',', (string) ($query['ids'] ?? '')))) as $id) {
+                $ids[] = $id;
+            }
+        }
+
+        sort($ids);
+
+        return $ids;
+    }
+
+    /**
+     * No request went to Upload18 (upload18.to or an old domain), to a playback domain it is known to use, or to any of
+     * $alsoHosts: 1.3.0 never asks the player for a duration.
+     *
+     * @param  list<string>  $alsoHosts
+     */
+    private function assertUpload18NeverAsked(array $alsoHosts = []): void
+    {
+        $asked = [];
+
+        foreach (Http::recorded() as [$request]) {
+            $host = Upload18Hosts::hostOf($request->url());
+
+            if ($host !== '' && (Upload18Hosts::isUpload18Host($host) || Upload18Hosts::matchesAny($host, [...Upload18Hosts::KNOWN_PLAY_HOSTS, ...$alsoHosts]))) {
+                $asked[] = $request->url();
+            }
+        }
+
+        $this->assertSame([], $asked, 'no request to Upload18 or its playback domain');
     }
 
     private function avdbItem(array $overrides = []): array

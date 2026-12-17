@@ -3308,13 +3308,19 @@
                         </div>
                         <div>
                             <label class="form-label fw-bold" for="upload18_api_url">{{__('Upload18 API URL')}}</label>
-                            <input id="upload18_api_url" type="url" name="upload18_api_url" class="form-control" value="{{ $value('uploads', 'upload18_api_url', config('services.upload18.api_url', 'https://upload18.org/api')) }}">
+                            <input id="upload18_api_url" type="url" name="upload18_api_url" class="form-control" value="{{ $value('uploads', 'upload18_api_url', config('services.upload18.api_url', \App\Support\Upload18\Upload18Hosts::API_URL)) }}">
+                        </div>
+                        <div>
+                            <label class="form-label fw-bold" for="upload18_play_host_override">{{__('Upload18 player domain')}}</label>
+                            <input id="upload18_play_host_override" type="text" name="upload18_play_host_override" class="form-control" value="{{ $value('uploads', 'upload18_play_host_override', '') }}" placeholder="{{ \App\Support\Upload18\Upload18Playback::host() }}">
+                            <div class="form-text small">{{ __('Leave empty to follow Upload18 automatically (now :host).', ['host' => \App\Support\Upload18\Upload18Playback::host()]) }}</div>
                         </div>
                         @foreach([
                             ['upload18_default_cid', __('Upload18 Category ID'), config('services.upload18.default_cid', '15'), 'Remote category index'],
                             ['upload18_default_fid', __('Upload18 Server ID'), config('services.upload18.default_fid', '18'), 'Remote storage server node'],
-                            ['upload18_default_mycid', __('Upload18 Account Folder ID'), config('services.upload18.default_mycid', '0'), 'User folder identifier'],
-                            ['upload18_chunk_size_mb', __('Chunk Size (MB)'), config('site.upload18_chunk_size_mb', $uploadDefaults['upload18_chunk_size_mb']), 'Chunk slicing for stable uploads', $uploadDefaults['upload18_chunk_size_mb_min'], $uploadDefaults['upload18_chunk_size_mb_max']],
+                            ['upload18_default_mycid', __('Upload18 own category number'), config('services.upload18.default_mycid', '0'), 'One of your own Upload18 categories (0 = none)'],
+                            ['upload18_folder_id', __('Upload18 upload folder'), config('services.upload18.folder_id', '0'), 'Upload18 folder for new uploads (0 = none)'],
+                            ['upload18_chunk_size_mb', __('Chunk Size (MB)'), config('site.upload18_chunk_size_mb', $uploadDefaults['upload18_chunk_size_mb']), 'Chunk slicing for stable uploads (Upload18 takes at most 50 MB)', $uploadDefaults['upload18_chunk_size_mb_min'], \App\Http\Controllers\Admin\SettingsController::upload18ChunkSizeMaxMb()],
                             ['upload18_thumbnail_count', __('Auto Thumbnail Count'), config('site.upload18_thumbnail_count', $uploadDefaults['upload18_thumbnail_count']), 'Frames extracted per video', $uploadDefaults['upload18_thumbnail_count_min'], $uploadDefaults['upload18_thumbnail_count_max']],
                             ['max_thumbnail_size', __('Thumbnail Max Size (KB)'), config('site.max_thumbnail_size', $uploadDefaults['max_thumbnail_size']), 'Max allowable image size', $uploadDefaults['max_thumbnail_size_min'], $uploadDefaults['max_thumbnail_size_max']],
                         ] as $field)
@@ -3324,6 +3330,18 @@
                                 <div class="form-text small">{{ $field[3] }}</div>
                             </div>
                         @endforeach
+                    </div>
+                    <div class="avd-switch-grid mt-3">
+                        {{-- Saved only when sent (SettingsController: only_when_sent), and a browser leaves an unticked box out:
+                             this "0" is sent every time, and a ticked box after it sends "1", which PHP keeps (the last one wins). --}}
+                        <input type="hidden" name="upload18_force_ipv4" value="0">
+                        <label class="avd-switch-card">
+                            <input class="form-check-input" type="checkbox" name="upload18_force_ipv4" value="1" @checked($isChecked('uploads', 'upload18_force_ipv4', '0'))>
+                            <span>
+                                <span class="fw-bold d-block">{{__('Connect to Upload18 over IPv4 only')}}</span>
+                                <span class="text-muted small">{{__('Turn this on when the server reaches Upload18 over IPv6 but only its IPv4 address is on the key\'s whitelist. Off: the server chooses the address.')}}</span>
+                            </span>
+                        </label>
                     </div>
                 </div>
                 <button class="btn btn-primary mt-4 px-4 py-2" type="submit"><i class="fa-solid fa-save me-1"></i> {{__('Save Upload Settings')}}</button>

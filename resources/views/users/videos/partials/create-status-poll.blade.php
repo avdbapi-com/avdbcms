@@ -1,7 +1,8 @@
-{{-- The Upload18 draft completion poll (moved here VERBATIM from users/videos/create.blade.php, included where it
-     was): the 10 s create-status check, its stop on is_failed, the ready notice and the failed notice, whose <template>
-     sits here too because the script finds it by its id (document.getElementById('upload18-failed-notice')). Part of
-     the Upload18 upload flow: hands-off (this whole file is guarded). Include it unchanged. --}}
+{{-- The Upload18 draft completion poll and failed notice (AVDBCMS 1.3.0): the 10 s create-status check, its stop
+     on is_failed, the ready-refresh notice and the failed notice, whose <template> sits here too because the script
+     finds it by id (document.getElementById('upload18-failed-notice')). The server-thumbnail capture that used to
+     share this partial was retired in 1.3.0 (browser thumbnails only), so this is no longer a verbatim, guarded
+     copy. Keep the 1.2.3 poll timing and the R1-006 reload rule below. --}}
 @push('scripts')
     @if ($video->is_draft && ! $video->embed_code)
         {{-- Shown by the completion check below when the upload failed while this page was open (Upload18 never finished
@@ -41,18 +42,7 @@
 
             const VIDEO_ID = {{ $video->id }};
             const CREATE_STATUS_ENDPOINT = @json(route('videos.create-status', ['video' => $video->id], false));
-            const GENERATE_SERVER_THUMBNAILS_ENDPOINT = @json(route('videos.generate-server-thumbnails', ['video' => $video->id], false));
-            const CSRF_TOKEN = '{{ csrf_token() }}';
-            const THUMBNAIL_COUNT = {{ max(1, min(5, (int) config('site.upload18_thumbnail_count', 3))) }};
-            const IS_UPLOAD18 = @json((bool) $video->is_upload18);
             const SHOULD_POLL_UPLOAD_COMPLETION = @json((bool) ($video->is_draft && !$video->embed_code));
-            const SKIP_KEY = 'tp_skip_' + VIDEO_ID;
-            const SKIP_VALUE = 'manual:server-fallback-v1';
-            const DONE_KEY = 'tp_done_' + VIDEO_ID;
-            const DONE_TTL_MS = 10 * 60 * 1000;
-            const STREAM_READY_UNTIL_KEY = 'tp_stream_ready_until_' + VIDEO_ID;
-            const STREAM_READY_DEADLINE_TTL_MS = 30 * 60 * 1000;
-            const STREAM_READY_DELAY_SECONDS = 30;
             {{-- 1.2.3 (R1-006, owner-approved 2026-10-27): the page was printed with this draft's pictures; the completion
                  check reloads it only when the state CHANGED since then (the Upload18 embed arrived, or the first ready
                  picture appeared), and never twice for the same state (the state that caused a reload is remembered for
@@ -173,186 +163,6 @@
             }
 
             pollUploadCompletion();
-
-            const widget = document.getElementById('thumb-processing');
-            if (!widget) return;
-
-            const doneAt = parseInt(localStorage.getItem(DONE_KEY) || '0', 10);
-            const recentlyDone = Number.isFinite(doneAt) && doneAt > 0 && Date.now() - doneAt < DONE_TTL_MS;
-            if (doneAt && !recentlyDone) {
-                localStorage.removeItem(DONE_KEY);
-            }
-
-            const skipValue = localStorage.getItem(SKIP_KEY);
-            if (skipValue && skipValue !== SKIP_VALUE) {
-                localStorage.removeItem(SKIP_KEY);
-            }
-
-            if (!IS_UPLOAD18 || skipValue === SKIP_VALUE || recentlyDone) {
-                widget.remove();
-                return;
-            }
-
-            const countdownEl = document.getElementById('tp-number');
-            const progressEl = document.getElementById('tp-progress');
-            const statusEl = document.getElementById('tp-status');
-            const circumference = 2 * Math.PI * 65;
-            progressEl.style.strokeDasharray = circumference;
-            progressEl.style.strokeDashoffset = circumference;
-
-            function setStep(stepId, state) {
-                const el = document.getElementById(stepId);
-                if (!el) return;
-                const icon = el.querySelector('span:first-child');
-                el.classList.remove('done', 'active', 'error');
-                el.classList.add(state);
-                if (state === 'active') {
-                    icon.innerHTML = '<span class="tp-spin"><i class="fa-solid fa-gear"></i></span>';
-                } else if (state === 'done') {
-                    icon.innerHTML = '<span class="check"><i class="fa-solid fa-check"></i></span>';
-                } else if (state === 'error') {
-                    icon.innerHTML = '<span class="text-danger"><i class="fa-solid fa-circle-xmark"></i></span>';
-                }
-            }
-
-            function setProgress(pct) {
-                const offset = circumference * (1 - pct / 100);
-                progressEl.style.strokeDashoffset = offset;
-                countdownEl.textContent = Math.round(pct) + '%';
-            }
-
-            async function waitForUpload18StorageReady() {
-                const startProgress = 35;
-                const endProgress = 45;
-                const now = Date.now();
-                let readyAt = parseInt(localStorage.getItem(STREAM_READY_UNTIL_KEY) || '0', 10);
-
-                if (!Number.isFinite(readyAt) || readyAt <= 0 || now - readyAt > STREAM_READY_DEADLINE_TTL_MS) {
-                    readyAt = now + STREAM_READY_DELAY_SECONDS * 1000;
-                    localStorage.setItem(STREAM_READY_UNTIL_KEY, String(readyAt));
-                }
-
-                while (true) {
-                    const remainingMs = readyAt - Date.now();
-                    if (remainingMs <= 0) break;
-
-                    const remaining = Math.ceil(remainingMs / 1000);
-                    const elapsed = Math.max(0, STREAM_READY_DELAY_SECONDS - remainingMs / 1000);
-                    const progress = startProgress + (Math.min(elapsed, STREAM_READY_DELAY_SECONDS) / STREAM_READY_DELAY_SECONDS) * (endProgress - startProgress);
-                    setProgress(progress);
-                    countdownEl.textContent = remaining + 's';
-                    statusEl.innerHTML = '<i class="fa-solid fa-clock me-2"></i>{{ __("Finalizing stream files...") }} ' + remaining + 's';
-                    await new Promise(r => setTimeout(r, Math.min(1000, remainingMs)));
-                }
-
-                setProgress(endProgress);
-            }
-
-            async function generateServerThumbnails() {
-                const response = await fetch(GENERATE_SERVER_THUMBNAILS_ENDPOINT, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Accept': 'application/json',
-                        'X-CSRF-TOKEN': CSRF_TOKEN,
-                        'X-Requested-With': 'XMLHttpRequest',
-                    },
-                    credentials: 'same-origin',
-                    body: JSON.stringify({count: THUMBNAIL_COUNT}),
-                });
-
-                const data = await response.json().catch(() => ({}));
-                if (!response.ok) {
-                    throw new Error(data.message || data.error || 'Server thumbnail generation failed (HTTP ' + response.status + ')');
-                }
-
-                return data;
-            }
-
-            function skipOverlay() {
-                localStorage.setItem(SKIP_KEY, SKIP_VALUE);
-                localStorage.removeItem(STREAM_READY_UNTIL_KEY);
-                widget.classList.add('fade-out');
-                setTimeout(() => { try { widget.remove(); } catch(e){} }, 800);
-            }
-
-            function finishOverlay() {
-                localStorage.removeItem(SKIP_KEY);
-                localStorage.removeItem(STREAM_READY_UNTIL_KEY);
-                localStorage.setItem(DONE_KEY, String(Date.now()));
-                widget.classList.add('fade-out');
-                setTimeout(() => { try { widget.remove(); } catch(e){} }, 800);
-            }
-
-            const skipAlwaysBtn = document.getElementById('tp-skip-always');
-            if (skipAlwaysBtn) {
-                skipAlwaysBtn.addEventListener('click', function() {
-                    skipOverlay();
-                });
-            }
-
-            widget.classList.add('is-visible');
-            runThumbnailGeneration();
-
-            async function runThumbnailGeneration() {
-                try {
-                    setStep('step-process', 'active');
-                    statusEl.innerHTML = '<i class="fa-solid fa-cloud-arrow-up me-2"></i>{{ __("Waiting for video to be ready...") }}';
-                    setProgress(5);
-
-                    await waitForUpload18StorageReady();
-
-                    setStep('step-process', 'done');
-                    setStep('step-stream', 'done');
-                    setStep('step-capture', 'active');
-                    setProgress(72);
-                    countdownEl.textContent = '72%';
-                    statusEl.innerHTML = '<i class="fa-solid fa-camera me-2"></i>{{ __("Generating thumbnails on server...") }}';
-
-                    const data = await generateServerThumbnails();
-
-                    setStep('step-capture', 'done');
-                    setProgress(100);
-                    statusEl.innerHTML = '<i class="fa-solid fa-check-circle text-success me-2"></i>' + data.count + ' {{ __("thumbnails generated!") }}';
-                    window.dispatchEvent(new CustomEvent('thumbnails-generated', {
-                        detail: data.data,
-                    }));
-                    setTimeout(() => finishOverlay(), 1800);
-                } catch (err) {
-                    console.error('Server thumbnail generation error:', err);
-                    setStep('step-process', 'error');
-                    setStep('step-stream', 'error');
-                    setStep('step-capture', 'error');
-                    setProgress(0);
-                    countdownEl.textContent = '!';
-                    statusEl.innerHTML = '<div class="text-warning" style="font-size:0.85rem"><i class="fa-solid fa-triangle-exclamation me-2"></i>' + err.message + '</div>' +
-                        '<div class="mt-3 d-flex gap-2 justify-content-center">' +
-                            '<button type="button" class="btn btn-sm btn-outline-info" id="tp-retry-btn"><i class="fa-solid fa-rotate-right me-1"></i>{{ __("Retry") }}</button>' +
-                            '<button type="button" class="btn btn-sm btn-outline-secondary" id="tp-skip-btn"><i class="fa-solid fa-forward me-1"></i>{{ __("Skip") }}</button>' +
-                        '</div>' +
-                        '<div class="mt-2"><small class="text-muted">{{ __("You can upload a thumbnail manually below.") }}</small></div>';
-
-                    const autoDismiss = setTimeout(() => skipOverlay(), 3000);
-
-                    const retryBtn = document.getElementById('tp-retry-btn');
-                    if (retryBtn) {
-                        retryBtn.addEventListener('click', function() {
-                            clearTimeout(autoDismiss);
-                            localStorage.removeItem(SKIP_KEY);
-                            localStorage.removeItem(DONE_KEY);
-                            runThumbnailGeneration();
-                        }, { once: true });
-                    }
-
-                    const skipBtn = document.getElementById('tp-skip-btn');
-                    if (skipBtn) {
-                        skipBtn.addEventListener('click', function() {
-                            clearTimeout(autoDismiss);
-                            skipOverlay();
-                        }, { once: true });
-                    }
-                }
-            }
         })
     </script>
 @endpush

@@ -6,7 +6,7 @@ use Illuminate\Support\HtmlString;
 
 /**
  * Admin texts on a right-to-left page (Arabic, or "Show every language right to left"). A menu path that stays in
- * English inside a translated sentence ("upload18.org > API > Keys & security > Restricted keys", the screens of
+ * English inside a translated sentence ("upload18.to > API > Keys & security > Restricted keys", the screens of
  * another service, which keep their English names) is a left-to-right run between right-to-left words: without help,
  * the bidirectional algorithm turns its arrows round and moves its steps and the punctuation after it. Each such path
  * is isolated left to right, so it reads in its own order as one unit: on a page with <bdi dir="ltr"> (html()), in
@@ -17,7 +17,7 @@ final class AdminText
 {
     /**
      * One step of an English path: Latin letters and digits with the joiners of menu names (& + ' / _ -), a dot only
-     * inside a word ("upload18.org"), a bracket only as a pair the step opens and closes itself ("Import videos
+     * inside a word ("upload18.to"), a bracket only as a pair the step opens and closes itself ("Import videos
      * (AVDBAPI)"), a space only before another such character or such a pair (so a step never swallows the space or the
      * full stop after it, nor the bracket that closes a sentence's own "(... Money > Ads)": R3-074).
      */

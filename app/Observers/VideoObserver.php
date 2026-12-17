@@ -7,6 +7,7 @@ use App\Events\Video\VideoPublished;
 use App\Helpers\File;
 use App\Models\Video;
 use App\Services\PublicVideoFeedService;
+use App\Support\ImportTombstones;
 use App\Support\VideoBans;
 use Illuminate\Support\Facades\DB;
 
@@ -104,6 +105,11 @@ class VideoObserver
         if (!$video->isForceDeleting()) {
             return;
         }
+
+        // An imported video an admin removes for good (e.g. a DMCA takedown) must not be brought back by the next
+        // import (IMPORTERS-4): remember its source + remote id so the AVDB/XVID importers skip it. Suppressed while an
+        // importer itself cleans up a trashed row to reimport the same item (App\Support\ImportTombstones).
+        ImportTombstones::recordForVideo($video);
 
         // Remove video file
         File::deleteIfExist($video->file, Video::VIDEO_FOLDER);

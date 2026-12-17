@@ -93,7 +93,7 @@ class AdminActionsDetailsTest extends TestCase
             'row times, views' => ['update.row_times', LegacyRowTimes::auditDetails('views', 1204, null, 'Asia/Bangkok')],
             'row times, 1 subscription' => ['update.row_times', LegacyRowTimes::auditDetails('subscriptions', 1, null, 'America/New_York')],
             'row times, playlists' => ['update.row_times', LegacyRowTimes::auditDetails('saved_playlists', 3, null, 'UTC')],
-            'upload18 key' => ['update.upload18_key', $literal('app/Support/Upload18/BundledKey.php', "/'details' => '([^']*)'/")],
+            'upload18 key' => ['update.upload18_key', $literal('app/Support/Upload18/BundledKey.php', "/'details' => '((?:[^'\\\\]|\\\\.)*)'/")],
             'admin IP lock' => ['security.admin_ip_lock.off', sprintf('Turned off from the command line: %d %s removed.', 3, 'entries')],
             'update check' => ['update.check', 'available 1.2.4 (api)'],
             'update finished' => ['update.finished', '1.2.2 -> 1.2.3 (16 database changes)'],

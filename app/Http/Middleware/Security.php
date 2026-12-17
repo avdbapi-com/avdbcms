@@ -2,7 +2,10 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\Setting;
 use App\Support\Environment;
+use App\Support\Upload18\Upload18Hosts;
+use App\Support\Upload18\Upload18Playback;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -130,6 +133,7 @@ class Security
         // CSP header if admin enabled it
         if (config('site.csp_enabled', false)) {
             $csp = config('site.csp_directives', '') ?: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';";
+            $csp = $this->withUpload18Sources($csp);
             $csp = $this->isIframeException($request) ? $this->cspForIframeException($csp) : $csp;
             $response->headers->set('Content-Security-Policy', $csp);
         }
@@ -355,6 +359,141 @@ class Security
         }
 
         return implode('; ', $directives) . ';';
+    }
+
+    /**
+     * When CSP is on, keep the Upload18 player and the upload path working: add the current Upload18 playback
+     * domain(s) to frame-src, and https://upload18.to plus the last storage-node host to connect-src. It only ever
+     * widens a directive that already exists or that default-src stands in for (it never narrows one and never
+     * touches any other directive); a resource type that was unrestricted (no matching directive and no
+     * default-src) is left unrestricted. Upload18's player redirects to a per-session host (seen: *.playfree.cyou)
+     * that an owner must still allow in frame-src themselves — UPGRADE.md documents this. CSP stays off by default,
+     * and any failure here leaves the admin's own policy untouched.
+     */
+    private function withUpload18Sources(string $csp): string
+    {
+        try {
+            $frameSources = [];
+            foreach (Upload18Playback::frameHosts() as $host) {
+                if (is_string($host) && $host !== '') {
+                    $frameSources[] = 'https://' . $host;
+                }
+            }
+
+            $connectSources = [Upload18Hosts::SITE_URL];
+            $nodeHost = $this->rememberedNodeHost();
+            if ($nodeHost !== null) {
+                $connectSources[] = 'https://' . $nodeHost;
+            }
+
+            $directives = $this->parseCspDirectives($csp);
+            $directives = $this->mergeCspSources($directives, 'frame-src', $frameSources);
+            $directives = $this->mergeCspSources($directives, 'connect-src', $connectSources);
+
+            return $this->buildCspDirectives($directives);
+        } catch (Throwable) {
+            return $csp;
+        }
+    }
+
+    /** The last Upload18 storage-node host returned by /directupload (uploads.upload18_node_host), or null. */
+    private function rememberedNodeHost(): ?string
+    {
+        $raw = Setting::getGroup(Upload18Playback::GROUP)['upload18_node_host'] ?? null;
+
+        if (! is_string($raw) || trim($raw) === '') {
+            return null;
+        }
+
+        $raw = trim($raw);
+        $host = str_contains($raw, '://') ? Upload18Hosts::hostOf($raw) : strtolower(rtrim($raw, '.'));
+
+        return preg_match('/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/', $host) === 1
+            ? $host
+            : null;
+    }
+
+    /**
+     * Split a CSP string into its directives, keyed by lower-case name in their original order, each a list of
+     * source tokens. A repeated directive keeps its first occurrence (as a browser does).
+     *
+     * @return array<string, list<string>>
+     */
+    private function parseCspDirectives(string $csp): array
+    {
+        $directives = [];
+
+        foreach (explode(';', $csp) as $part) {
+            $tokens = array_values(array_filter(preg_split('/\s+/', trim($part)) ?: [], static fn (string $t): bool => $t !== ''));
+
+            if ($tokens === []) {
+                continue;
+            }
+
+            $name = strtolower(array_shift($tokens));
+
+            if (! isset($directives[$name])) {
+                $directives[$name] = $tokens;
+            }
+        }
+
+        return $directives;
+    }
+
+    /**
+     * Add $sources to directive $name without narrowing the policy: extend it when it is present, otherwise seed
+     * it from default-src (so the resource type keeps whatever default-src allowed) and extend that; when neither
+     * is present the resource type is unrestricted and stays untouched. 'none' is dropped once real sources join it.
+     *
+     * @param  array<string, list<string>>  $directives
+     * @param  list<string>  $sources
+     * @return array<string, list<string>>
+     */
+    private function mergeCspSources(array $directives, string $name, array $sources): array
+    {
+        if ($sources === []) {
+            return $directives;
+        }
+
+        if (isset($directives[$name])) {
+            $base = $directives[$name];
+        } elseif (isset($directives['default-src'])) {
+            $base = $directives['default-src'];
+        } else {
+            return $directives;
+        }
+
+        $merged = [];
+        foreach (array_merge($base, $sources) as $source) {
+            if (strtolower($source) === "'none'") {
+                continue;
+            }
+
+            if (! in_array($source, $merged, true)) {
+                $merged[] = $source;
+            }
+        }
+
+        $directives[$name] = $merged;
+
+        return $directives;
+    }
+
+    /**
+     * Rebuild a CSP string from parsed directives (one with no sources, such as upgrade-insecure-requests, keeps
+     * its name alone).
+     *
+     * @param  array<string, list<string>>  $directives
+     */
+    private function buildCspDirectives(array $directives): string
+    {
+        $parts = [];
+
+        foreach ($directives as $name => $sources) {
+            $parts[] = trim($name . ' ' . implode(' ', $sources));
+        }
+
+        return implode('; ', $parts) . ';';
     }
 
     private function frameAncestorsDirective(): ?string

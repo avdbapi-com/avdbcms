@@ -14,6 +14,7 @@ use App\Models\XvidImportRun;
 use App\Models\XvidImportSchedule;
 use App\Support\AvdbStarterViews;
 use App\Support\Environment;
+use App\Support\ImportTombstones;
 use App\Support\PhpBinary;
 use App\Support\RuntimeEnv;
 use App\Support\ShellRunner;
@@ -25,6 +26,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class XvidImportController
@@ -35,6 +37,9 @@ class XvidImportController
     public const DEFAULT_SCHEDULE_CATEGORIES = [65];
 
     private const API_SUMMARY_CACHE_SECONDS = 600;
+
+    /** Delete in id batches this size so a huge imported-video set never overflows the DB's bound-parameter limit. */
+    private const DELETE_ID_CHUNK = 5000;
 
     public function index()
     {
@@ -398,6 +403,10 @@ class XvidImportController
         if ($ids !== []) {
             XvidImportRun::whereIn('id', $ids)->whereIn('status', ['queued', 'starting', 'running'])->update([
                 'status' => 'cancelled',
+                // IMPORTERS-6: the running importer only stops when cancel_requested is set (it reads that flag, not the
+                // status). Without this, Force stop / Clean All left the import creating videos and then overwriting the
+                // 'cancelled' status with 'finished'.
+                'cancel_requested' => true,
                 'message' => __('Force stopped by admin.'),
                 'finished_at' => now(),
             ]);
@@ -409,6 +418,8 @@ class XvidImportController
     public function clean()
     {
         $stopped = count($this->stopActiveRuns());
+        // "Clean All" is the reset: let items an admin deleted be imported again (IMPORTERS-4).
+        ImportTombstones::clearSource(ImportTombstones::SOURCE_XVID);
 
         $videoIds = Video::withTrashed()
             ->where(function ($q) {
@@ -435,23 +446,46 @@ class XvidImportController
             ]);
         }
 
-        DB::transaction(function () use ($videoIds): void {
-            DB::table('video_translations')->whereIn('video_id', $videoIds)->delete();
-            DB::table('video_tags')->whereIn('video_id', $videoIds)->delete();
-            DB::table('thumbnails')->whereIn('video_id', $videoIds)->delete();
-            DB::table('views')->whereIn('video_id', $videoIds)->delete();
-            if (Schema::hasTable('video_view_daily_stats')) {
-                DB::table('video_view_daily_stats')->whereIn('video_id', $videoIds)->delete();
+        // IMPORTERS-7: delete in id batches, never one whereIn over every id, so a site with more than ~65k imported
+        // videos does not overflow the database's bound-parameter limit (which would delete nothing after the runs were
+        // already stopped). IMPORTERS-8: collect the thumbnail files first and remove them, so Clean All does not leave
+        // the downloaded images behind on disk.
+        $idChunks = array_chunk($videoIds, self::DELETE_ID_CHUNK);
+
+        $thumbnailFiles = [];
+        foreach ($idChunks as $chunk) {
+            foreach (DB::table('thumbnails')->whereIn('video_id', $chunk)->whereNotNull('file')->pluck('file') as $file) {
+                if ($file !== null && $file !== '') {
+                    $thumbnailFiles[] = $file;
+                }
             }
-            DB::table('comments')->whereIn('video_id', $videoIds)->delete();
-            DB::table('subtitles')->whereIn('video_id', $videoIds)->delete();
-            DB::table('playlist_has_videos')->whereIn('video_id', $videoIds)->delete();
-            DB::table('playback_progress_signals')->whereIn('video_id', $videoIds)->delete();
-            DB::table('featured_content')->whereIn('video_id', $videoIds)->delete();
-            DB::table('interactions')->where('likeable_type', Video::class)->whereIn('likeable_id', $videoIds)->delete();
-            DB::table('reports')->where('reportable_type', Video::class)->whereIn('reportable_id', $videoIds)->delete();
-            DB::table('videos')->whereIn('id', $videoIds)->delete();
+        }
+
+        DB::transaction(function () use ($idChunks): void {
+            $hasDailyStats = Schema::hasTable('video_view_daily_stats');
+
+            foreach ($idChunks as $chunk) {
+                DB::table('video_translations')->whereIn('video_id', $chunk)->delete();
+                DB::table('video_tags')->whereIn('video_id', $chunk)->delete();
+                DB::table('thumbnails')->whereIn('video_id', $chunk)->delete();
+                DB::table('views')->whereIn('video_id', $chunk)->delete();
+                if ($hasDailyStats) {
+                    DB::table('video_view_daily_stats')->whereIn('video_id', $chunk)->delete();
+                }
+                DB::table('comments')->whereIn('video_id', $chunk)->delete();
+                DB::table('subtitles')->whereIn('video_id', $chunk)->delete();
+                DB::table('playlist_has_videos')->whereIn('video_id', $chunk)->delete();
+                DB::table('playback_progress_signals')->whereIn('video_id', $chunk)->delete();
+                DB::table('featured_content')->whereIn('video_id', $chunk)->delete();
+                DB::table('interactions')->where('likeable_type', Video::class)->whereIn('likeable_id', $chunk)->delete();
+                DB::table('reports')->where('reportable_type', Video::class)->whereIn('reportable_id', $chunk)->delete();
+                DB::table('videos')->whereIn('id', $chunk)->delete();
+            }
         });
+
+        foreach ($thumbnailFiles as $file) {
+            Storage::disk('local')->delete(Video::THUMBNAIL_FOLDER.'/'.$file);
+        }
 
         Cache::forget('xvidapi_admin_stats');
         AuditLogController::log('import.xvid.cleaned', ImportAudit::cleaned($count, 0, $stopped));
@@ -773,6 +807,14 @@ class XvidImportController
             return;
         }
 
+        // IMPORTERS-17: in queue mode the run was dispatched to the queue (RunXvidImport) and must wait for a worker.
+        // Claiming it here as 'starting' makes the queued job skip it (it only runs a 'queued' run) while the re-dispatch
+        // is dropped by ShouldBeUnique, so on a host where the extra queue:work --once cannot start the run never runs.
+        // AVDB guards the same way (AvdbImportController::autoStartQueuedRun).
+        if (strtolower(trim((string) RuntimeEnv::get('XVID_IMPORT_MODE', 'auto'))) === 'queue') {
+            return;
+        }
+
         $claimed = XvidImportRun::query()
             ->whereKey($run->id)
             ->where('status', 'queued')
@@ -813,6 +855,9 @@ class XvidImportController
             ->where('updated_at', '<', now()->subMinutes(30))
             ->update([
                 'status' => 'failed',
+                // IMPORTERS-6: also ask a process that is still alive but no longer reporting to stop at its next
+                // cancellation checkpoint, so it cannot later overwrite this with 'finished'.
+                'cancel_requested' => true,
                 'message' => __('Marked failed due to inactivity.'),
                 'finished_at' => now(),
             ]);
@@ -824,6 +869,8 @@ class XvidImportController
             if ($run->updated_at && $run->updated_at->lt(now()->subMinutes(30))) {
                 $run->forceFill([
                     'status' => 'failed',
+                    // IMPORTERS-6: stop a still-alive but silent process at its next checkpoint.
+                    'cancel_requested' => true,
                     'message' => __('Marked failed due to inactivity.'),
                     'finished_at' => now(),
                 ])->save();

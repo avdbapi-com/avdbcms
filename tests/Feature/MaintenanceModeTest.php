@@ -69,6 +69,9 @@ class MaintenanceModeTest extends TestCase
         $this->assertNotSame(503, $this->postJson('/paypal-webhook', [])->getStatusCode());
         $this->assertNotSame(503, $this->postJson('/stripe-webhook', [])->getStatusCode());
         // an upload that is already running is never cut by the maintenance switch (the Upload18 routes run as before)
+        // The status endpoint answers 503 when no Upload18 key is set; give it one so this checks the maintenance
+        // exemption, not the "host not configured" case (both use 503).
+        config(['services.upload18.api_key' => 'maintenance-test-key']);
         $member = User::factory()->create();
         $this->assertNotSame(503, $this->actingAs($member, 'sanctum')->getJson('/api/videos/upload18/status?uploadId=missing')->getStatusCode());
 

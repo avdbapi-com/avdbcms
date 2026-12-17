@@ -1,11 +1,12 @@
 {
     "about": "The texts older AVDBCMS releases shipped in lang/<locale>.json for keys whose text this release changed. When an update finishes, a text of a language file that is still exactly one of these old texts gets the new one; texts the owner changed stay. \"removed\": the keys older releases shipped that this release no longer has, with the texts they had (both by the first 16 hex characters of their SHA-256): such a key leaves a language file while its text is still one of them. Made by scripts/shipped-texts.php at every release build: do not edit by hand.",
     "format": 1,
-    "for": "1.2.3",
+    "for": "1.3.0",
     "versions": [
         "1.2.0",
         "1.2.1",
-        "1.2.2"
+        "1.2.2",
+        "1.2.3"
     ],
     "texts": {
         "ar": {

@@ -17,8 +17,11 @@ use App\Support\AvdbDurationBackfill;
 use App\Support\AvdbStarterViews;
 use App\Support\ChannelCustomizationSettings;
 use App\Support\ContentSafety;
+use App\Support\ImportTombstones;
+use App\Support\OutboundUrl;
 use App\Support\RemoteVideoDuration;
 use App\Support\SeoSitemapCache;
+use App\Support\Upload18\Upload18Playback;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Database\QueryException;
@@ -109,6 +112,12 @@ class ImportAvdbVideos extends Command
         6 => 6,
         7 => 7,
     ];
+
+    /** @var array<int, int> resolved local category id per mapped id, so a deleted category is only looked up once */
+    private array $resolvedCategoryIdCache = [];
+
+    /** The existing category an import falls back to when a mapped one was deleted; -1 until looked up, 0 = none. */
+    private int $fallbackCategoryId = -1;
 
     private ?AvdbImportRun $run = null;
 
@@ -272,6 +281,13 @@ class ImportAvdbVideos extends Command
         } else {
             $this->requireExactTranslationTitles = true;
         }
+
+        // Claim the run as running before the category page-count probe below, which can take tens of seconds against a
+        // slow AVDB list API. Without this the run stays 'starting' with no started_at, and the admin poll's
+        // autoStartQueuedRun() resets it to 'queued' after 30 s and spawns a second avdb:import for the SAME run id
+        // (IMPORTERS-5): doubled API load, unique-key collisions counted as failed, and creator inserts falling back to
+        // the admin account. A spawn that never reaches this point still leaves the run 'starting' for the retry.
+        $this->markRunStarting();
 
         $listApiBase = ($translatedOnly || $fullLangs) ? $this->apiBaseForLocale('en') : $this->apiBaseForLocale($apiLang);
         $plannedPages = $ids !== []
@@ -888,6 +904,15 @@ class ImportAvdbVideos extends Command
             return false;
         }
 
+        // IMPORTERS-4: an item an admin deleted for good (e.g. a DMCA takedown) is never recreated. The tombstone is
+        // cleared by "Clean All AVDB" or `php artisan imports:tombstones forget` when the owner wants it back.
+        if (ImportTombstones::isBlocked(ImportTombstones::SOURCE_AVDB, $avdbId)) {
+            $this->skipped++;
+            $this->recordPageIssue($pageIssues, 'skipped', $avdbId, $this->titleFromItem($item), 'deleted by admin (tombstoned)');
+
+            return false;
+        }
+
         // 1.2.3: the pages and ID chunks leave these out before; every other way into this method is checked here too,
         // and so are the texts of the other languages fetched for the item (its original Japanese title, a translation
         // that names a minor): such an item is skipped as well, before anything is written.
@@ -1132,6 +1157,7 @@ class ImportAvdbVideos extends Command
         $this->plannedPages = $this->completedPages = 0;
         $this->plannedPagesPrecomputed = false;
         $this->avdbCreatorUserCache = [];
+        $this->resolvedCategoryIdCache = [];
         $this->usersHaveAvdbCreatorColumns = null;
         $this->fallbackImportUserId = null;
         $this->creatorAssignmentWarningWritten = false;
@@ -1351,7 +1377,7 @@ class ImportAvdbVideos extends Command
             'duration' => $duration,
             'size' => null,
             'user_id' => $userId,
-            'category_id' => $this->categoryMap[$catId] ?? 1,
+            'category_id' => $this->resolveLocalCategoryId($catId),
             'status' => VideoStatus::PUBLIC->value,
             'language' => $language,
             'published_at' => $publishedAt,
@@ -1444,12 +1470,78 @@ class ImportAvdbVideos extends Command
         $remoteHash = $this->avdbContentHashFromItem($item, $catId, $includeTags);
         $localHash = trim((string) ($video->avdb_content_hash ?? ''));
         if ($localHash !== '') {
-            return ! hash_equals($localHash, $remoteHash);
+            if (hash_equals($localHash, $remoteHash)) {
+                return false;
+            }
+
+            return ! $this->realignPreUpgradeContentHash($video, $item, $catId, $includeTags, $localHash, $remoteHash);
         }
 
         $remoteUpdatedAt = $this->avdbUpdatedAtFromItem($item);
         if ($remoteUpdatedAt && $video->avdb_updated_at && $remoteUpdatedAt->ne($video->avdb_updated_at)) {
             return true;
+        }
+
+        return true;
+    }
+
+    /**
+     * 1.3.0 hashes an item's play link in the form it stores (the Upload18 id, see extractEmbedCode), so a feed that
+     * moves to another playback domain is no content change; 1.2.3 hashed the feed's full play address. A row last
+     * written before 1.3.0 therefore holds a hash of the old form, and without this step the first import after the
+     * upgrade would rewrite every imported Upload18 video (updated_at moved, sitemap cache rebuilt, counted as updated).
+     * The same holds for a row this version wrote while the link's playback domain was still unknown to the site (the
+     * full address was stored and hashed) once Upload18's own answers have taught the site that domain.
+     *
+     * When the stored hash is the full-address hash of this very item, the item has not changed since the row was
+     * written: only the stored hash is brought to the new form, in one guarded column update that leaves updated_at,
+     * model events and the import counters alone; a stored full address is reduced to the id by the embed-code
+     * conversion (App\Support\Upload18\HostRewrite) and plays meanwhile (Upload18Playback::embedUrl reads it). Returns
+     * true when the row holds this unchanged item (no refresh needed).
+     *
+     * The conversion cannot recompute the hash itself: the hash covers feed fields the row does not keep (the raw name,
+     * type name, categories, tags), so the importer realigns each row the first time it meets the item again, before or
+     * after the conversion reached the row.
+     */
+    private function realignPreUpgradeContentHash(
+        Video $video,
+        array $item,
+        int $catId,
+        bool $includeTags,
+        string $localHash,
+        string $remoteHash
+    ): bool {
+        $feedLink = RemoteVideoDuration::playableLinkFromAvdbItem($item) ?? '';
+        if ($feedLink === ($this->extractEmbedCode($item) ?? '')) {
+            // Both forms hash the same value for this item (no link, or one that is not a recognised Upload18 play
+            // address), so the stored hash differs because the item itself changed.
+            return false;
+        }
+
+        if (! hash_equals($localHash, $this->avdbContentHashWithEmbedCode($item, $catId, $includeTags, $feedLink))) {
+            return false;
+        }
+
+        try {
+            // Only while the row still holds the hash read above, so a row another import rewrote meanwhile is left as
+            // it is. The query builder writes the one column: no updated_at, no saved/updated listeners.
+            $written = DB::table($video->getTable())
+                ->where($video->getKeyName(), $video->getKey())
+                ->where('avdb_content_hash', $video->getRawOriginal('avdb_content_hash'))
+                ->update(['avdb_content_hash' => $remoteHash]);
+        } catch (QueryException $e) {
+            if (DB::transactionLevel() > 0) {
+                // Inside the item's import transaction, retryImportItemDb owns database errors (retry or fail the item).
+                throw $e;
+            }
+
+            // The page's fast skip runs outside a transaction: the item is unchanged either way, and the next import
+            // tries the realignment again.
+            return true;
+        }
+
+        if ($written > 0) {
+            $video->forceFill(['avdb_content_hash' => $remoteHash])->syncOriginalAttribute('avdb_content_hash');
         }
 
         return true;
@@ -1480,7 +1572,7 @@ class ImportAvdbVideos extends Command
         }
 
         if (isset($this->categoryMap[$catId])) {
-            $updates['category_id'] = $this->categoryMap[$catId];
+            $updates['category_id'] = $this->resolveLocalCategoryId($catId);
         }
 
         if ($duration !== null) {
@@ -1745,7 +1837,15 @@ class ImportAvdbVideos extends Command
         $key = (string) $candidate['key'];
         $this->lastAvdbCreatorProfileChanged = false;
         if (isset($this->avdbCreatorUserCache[$key])) {
-            return User::query()->find($this->avdbCreatorUserCache[$key]);
+            $cached = User::query()->find($this->avdbCreatorUserCache[$key]);
+            if ($cached) {
+                return $cached;
+            }
+
+            // IMPORTERS-15: the cached creator was created inside an item transaction that later rolled back, so the id
+            // no longer exists. Forget the stale entry and recreate below, instead of returning null and sending this
+            // creator's remaining videos to the administrator account for the rest of the run.
+            unset($this->avdbCreatorUserCache[$key]);
         }
 
         try {
@@ -2982,21 +3082,23 @@ class ImportAvdbVideos extends Command
         }
 
         try {
-            $response = Http::timeout(10)->withOptions(['verify' => false])->get($posterUrl);
-            if (! $response->successful() || $response->body() === '') {
+            // SECURITY-7: a feed-named poster is fetched with TLS verification ON and only from a public internet
+            // address (no 127.0.0.1 / 169.254.169.254 SSRF), with the body size bounded. Returns null on any of those.
+            $body = $this->fetchFeedImage($posterUrl);
+            if ($body === null) {
                 return;
             }
 
             // Security plan S20: only a real picture becomes the stored thumbnail (an HTML or script body from the
             // provider or the network path never does); otherwise the remote poster address is used, as on any failure.
-            $info = strlen($response->body()) <= 10 * 1024 * 1024 ? @getimagesizefromstring($response->body()) : false;
+            $info = @getimagesizefromstring($body);
             if (! is_array($info) || ! in_array($info[2] ?? null, [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP, IMAGETYPE_GIF], true)
                 || (int) ($info[0] ?? 0) < 1 || (int) ($info[1] ?? 0) < 1) {
                 return;
             }
 
             $filename = (string) Str::uuid().'.jpg';
-            Storage::disk('local')->put(Video::THUMBNAIL_FOLDER.'/'.$filename, $response->body());
+            Storage::disk('local')->put(Video::THUMBNAIL_FOLDER.'/'.$filename, $body);
 
             Thumbnail::create([
                 'video_id' => $video->id,
@@ -3009,6 +3111,54 @@ class ImportAvdbVideos extends Command
         } catch (\Throwable $e) {
             $this->write("Thumbnail failed for video {$video->id}: ".Str::limit($e->getMessage(), 120));
         }
+    }
+
+    /**
+     * Fetch a feed-named image (poster/thumbnail) safely (SECURITY-7): only an http or https URL on a public internet address
+     * is fetched, with TLS verification on (the Guzzle default), redirects followed only to public addresses and pinned
+     * to the checked address (App\Support\OutboundUrl), and the body read in bounds so a hostile or on-path server
+     * cannot exhaust memory. Returns the body bytes, or null when the address is not public, the request fails, or the
+     * body is empty or larger than the cap.
+     */
+    private function fetchFeedImage(string $url): ?string
+    {
+        $url = trim($url);
+        if ($url === '' || ! OutboundUrl::isPublic($url)) {
+            return null;
+        }
+
+        $maxBytes = 10 * 1024 * 1024;
+
+        // SECURITY-7: use the curl handler (do NOT pass 'stream' => true, which forces Guzzle's stream handler
+        // and drops every curl option, so OutboundUrl's CURLOPT_RESOLVE pin would be lost and a DNS rebind
+        // could reach a private host after isPublic()). The body is bounded by CURLOPT_MAXFILESIZE (declared
+        // size) and a progress callback that aborts a chunked body once it passes the cap.
+        $options = OutboundUrl::options($url);
+        $options['curl'] = ($options['curl'] ?? []) + [CURLOPT_MAXFILESIZE => $maxBytes];
+
+        try {
+            $response = Http::timeout(10)
+                ->connectTimeout(8)
+                ->withHeaders(['Accept' => 'image/*'])
+                ->withOptions($options + [
+                    'progress' => static function ($downloadTotal, $downloadedBytes) use ($maxBytes): void {
+                        if (is_int($downloadedBytes) && $downloadedBytes > $maxBytes) {
+                            throw new \RuntimeException('feed image exceeds the size cap');
+                        }
+                    },
+                ])
+                ->get($url);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        if (! $response->successful()) {
+            return null;
+        }
+
+        $body = (string) $response->body();
+
+        return $body !== '' && strlen($body) <= $maxBytes ? $body : null;
     }
 
     private function parseTags(Video $video, array $item, bool $replace = false): bool
@@ -3491,9 +3641,23 @@ class ImportAvdbVideos extends Command
         return $slug;
     }
 
+    /**
+     * The embed code to store for a feed item. 1.3.0 stores only the Upload18 id/slug of an Upload18 play link
+     * (Video::embedUrl builds the current playback address and follows Upload18 when it moves its playback domain).
+     * A link is recognised on upload18.to, an old Upload18 domain, a known playback domain or one the site learned from
+     * Upload18 itself; any other link (another provider, or a playback domain the site has not learned yet) is kept
+     * exactly as the feed gave it, and plays once Upload18's own answers teach the site that domain. The feed never
+     * teaches it: only authenticated Upload18 API answers and Upload18's public feed may call
+     * Upload18Playback::remember(), so a wrong or forged import link cannot move the player of every video elsewhere.
+     */
     private function extractEmbedCode(array $item): ?string
     {
-        return RemoteVideoDuration::playableLinkFromAvdbItem($item);
+        $link = RemoteVideoDuration::playableLinkFromAvdbItem($item);
+        if ($link === null) {
+            return null;
+        }
+
+        return Upload18Playback::idFromEmbedCode($link) ?? $link;
     }
 
     private function posterUrlFromItem(array $item): ?string
@@ -3506,6 +3670,57 @@ class ImportAvdbVideos extends Command
         }
 
         return null;
+    }
+
+    /**
+     * The local category id for an AVDB category (1-7), guarded against a mapped category an admin deleted
+     * (IMPORTERS-15): an insert with a category_id that no longer exists violates the videos_category_id_foreign key and
+     * fails every item of that category, and other videos of a creator created in the same rolled-back transaction fall
+     * back to the administrator account. When the mapped category is gone, fall back to an existing one (the lowest id),
+     * resolved once per run. A lookup error keeps the mapped id (the 1.2.3 behaviour).
+     */
+    private function resolveLocalCategoryId(int $catId): int
+    {
+        $mapped = (int) ($this->categoryMap[$catId] ?? 1);
+
+        if (array_key_exists($mapped, $this->resolvedCategoryIdCache)) {
+            return $this->resolvedCategoryIdCache[$mapped];
+        }
+
+        if ($this->categoryExists($mapped)) {
+            return $this->resolvedCategoryIdCache[$mapped] = $mapped;
+        }
+
+        $fallback = $this->fallbackCategoryId();
+
+        return $this->resolvedCategoryIdCache[$mapped] = ($fallback > 0 ? $fallback : $mapped);
+    }
+
+    private function categoryExists(int $id): bool
+    {
+        if ($id <= 0) {
+            return false;
+        }
+
+        try {
+            return Category::query()->whereKey($id)->exists();
+        } catch (\Throwable) {
+            // On a lookup error, keep the mapped id rather than remapping every video of the run.
+            return true;
+        }
+    }
+
+    private function fallbackCategoryId(): int
+    {
+        if ($this->fallbackCategoryId !== -1) {
+            return $this->fallbackCategoryId;
+        }
+
+        try {
+            return $this->fallbackCategoryId = (int) (Category::query()->orderBy('id')->value('id') ?? 0);
+        } catch (\Throwable) {
+            return $this->fallbackCategoryId = 0;
+        }
     }
 
     private function configureImportTimeline(array $ids, array $categories, int $maxPages, int $pageSize, string $sortDirection, ?string $seed = null, ?int $estimatedSlotsOverride = null): void
@@ -3678,6 +3893,16 @@ class ImportAvdbVideos extends Command
 
     private function avdbContentHashFromItem(array $item, int $catId, bool $includeTags = true): string
     {
+        return $this->avdbContentHashWithEmbedCode($item, $catId, $includeTags, $this->extractEmbedCode($item) ?? '');
+    }
+
+    /**
+     * The content hash of an item, with $embedCode standing for its play link: the stored form (extractEmbedCode) for
+     * the hash this version writes, the feed's full play address for recognising a hash written before 1.3.0
+     * (realignPreUpgradeContentHash). Every other field, and the order of the fields, is what 1.2.3 hashed.
+     */
+    private function avdbContentHashWithEmbedCode(array $item, int $catId, bool $includeTags, string $embedCode): string
+    {
         $publishedAt = $this->parseDate($item['vod_pubdate'] ?? null);
         $updatedAt = $this->avdbUpdatedAtFromItem($item);
 
@@ -3694,7 +3919,7 @@ class ImportAvdbVideos extends Command
             'type_name' => $this->cleanText($item['type_name'] ?? ''),
             'category' => $this->normalizedHashList($item['category'] ?? ''),
             'poster_url' => $this->posterUrlFromItem($item) ?? '',
-            'embed_code' => $this->extractEmbedCode($item) ?? '',
+            'embed_code' => $embedCode,
             'duration' => $this->durationFromItem($item) ?? 0,
             'release_date' => $publishedAt?->toDateString() ?? '',
             'updated_at' => $updatedAt?->toDateTimeString() ?? '',
@@ -4077,6 +4302,25 @@ class ImportAvdbVideos extends Command
             'k' => $bytes * 1024,
             default => $bytes,
         };
+    }
+
+    /**
+     * Claim the run as running (status + started_at) before the slow category page-count probe, so the admin poll does
+     * not mistake a still-starting run for a stalled one and spawn a duplicate process (IMPORTERS-5). markRunRunning()
+     * fills in the full plan afterwards and keeps this started_at. A no-op when there is no run row (a console run with
+     * no --run-id).
+     */
+    private function markRunStarting(): void
+    {
+        if (! $this->run) {
+            return;
+        }
+
+        $this->saveImportRun(fn () => $this->run->forceFill([
+            'status' => 'running',
+            'started_at' => $this->run->started_at ?: now(),
+            'message' => 'Preparing import...',
+        ])->save());
     }
 
     private function markRunRunning(array $context): void

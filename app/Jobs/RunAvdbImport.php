@@ -60,8 +60,10 @@ class RunAvdbImport implements ShouldQueue, ShouldBeUnique
     public function middleware(): array
     {
         return [
+            // The overlap lock must outlive the whole job, or it could expire mid-import and let a second import run
+            // concurrently (IMPORTERS-11). Keep it at least as long as the job timeout.
             (new WithoutOverlapping('avdb-import'))
-                ->expireAfter(3600)
+                ->expireAfter($this->timeout)
                 ->dontRelease(),
         ];
     }
@@ -92,9 +94,33 @@ class RunAvdbImport implements ShouldQueue, ShouldBeUnique
     public function failed(Throwable $exception): void
     {
         $run = AvdbImportRun::query()->find($this->runId);
-        if ($run) {
-            $this->markFailed($run, $exception);
+        if (! $run) {
+            return;
         }
+
+        // A full-language import can run past the queue connection's retry_after, so a second worker re-reserves the job
+        // and the queue reports it failed (MaxAttemptsExceeded) while the first worker is still importing (IMPORTERS-11).
+        // Do not flip a run that is still making progress to 'failed': the running worker finishes it, and the re-reserved
+        // copy sees the run is no longer 'queued' and skips. A genuine exception has already marked the run failed in
+        // handle()'s catch, and a truly stalled run (no progress for a while) is settled here.
+        if ($this->runStillProgressing($run)) {
+            return;
+        }
+
+        $this->markFailed($run, $exception);
+    }
+
+    /** True when the run is still active and reported progress recently, so a queue "failed" callback is a spurious
+     *  re-reservation of a still-running import rather than a real failure. */
+    private function runStillProgressing(AvdbImportRun $run): bool
+    {
+        if (! in_array($run->status, ['queued', 'starting', 'running'], true)) {
+            return false;
+        }
+
+        $lastProgressAt = $run->updated_at ?: $run->started_at ?: $run->created_at;
+
+        return $lastProgressAt !== null && $lastProgressAt->gt(now()->subMinutes(10));
     }
 
     private function markFailed(AvdbImportRun $run, Throwable $e): void

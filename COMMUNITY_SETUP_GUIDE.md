@@ -20,7 +20,7 @@ If you just want to get your video platform running in 3 minutes without reading
 1. **Create Site & Database**:
    - In your panel (aaPanel, CloudPanel, HestiaCP, CyberPanel, 1Panel, Virtualmin, or cPanel), create a website for your domain with **PHP 8.3 or newer** and a new **MySQL/MariaDB database**.
 2. **Upload & Extract**:
-   - Upload the release ZIP you downloaded (for example, `avdbcms-1.2.2.zip`) to your website root folder and click **Extract** (or unzip).
+   - Upload the release ZIP you downloaded (for example, `avdbcms-1.3.0.zip`) to your website root folder and click **Extract** (or unzip).
 3. **Run Web Installer**:
    - Open your browser and navigate to: `https://yourdomain.com/install` (or `https://yourdomain.com/index.php/install`).
    - Enter your database name, user, password, and choose your admin username/password.
@@ -144,7 +144,7 @@ Use one file per site, never two that both have a `location /` block or `gzip` l
    - PHP Version: Select **PHP-8.3** or newer.
 2. **Upload & Extract**:
    - Open **Files**, navigate to `/www/wwwroot/yourdomain.com`.
-   - Upload `avdbcms-1.2.2.zip` and click **Unzip**.
+   - Upload `avdbcms-1.3.0.zip` and click **Unzip**.
 3. **Site Directory**:
    - In **Websites**, click your domain > **Site directory**.
    - Set **Running directory** to `/public` (or keep `/` if using our zero-config root runner).
@@ -289,7 +289,7 @@ Use one file per site, never two that both have a `location /` block or `gzip` l
 1. **Upload via File Manager**:
    - Log into cPanel > **File Manager**.
    - Navigate to `public_html`.
-   - Upload `avdbcms-1.2.2.zip` and click **Extract**.
+   - Upload `avdbcms-1.3.0.zip` and click **Extract**.
 2. **Select PHP Version**:
    - In cPanel, find **MultiPHP Manager** or **Select PHP Version**.
    - Set domain to **PHP 8.3** or newer.
@@ -402,7 +402,7 @@ Fresh installations do not start AVDB or XVIDAPI imports. Default schedule templ
 - **Admin Dashboard**: Access at `/admin/xvid-import` or use the top provider tabs.
 - **Key Features**:
   - **4K Ultra HD & Quality Badges**: Automatically detects and highlights 4K, 1080p, and HD resolution badges on video cards and watch pages.
-  - **Native Upload18 Player**: Renders fast, mobile-friendly embed players (`https://upload18.net/play/index/xvidapi-{id}`).
+  - **Native Upload18 Player**: Renders fast, mobile-friendly embed players. The importer stores only the Upload18 embed code (for example `xvidapi-12345`); the player loads it on Upload18's current playback domain automatically.
   - **Metadata Row**: Displays Movie Code, Quality, Actor pills, and Studio / Author in a clean metadata grid.
   - **Auto Creator Channels**: Creates dedicated creator channels with branded SVG initials avatars from actor and studio names.
   - **Tag Extraction**: Normalizes, cleans, and deduplicates tags for tag search and hashtag pills.

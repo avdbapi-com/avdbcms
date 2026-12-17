@@ -10,7 +10,7 @@ namespace App\Support;
  */
 final class AppVersion
 {
-    public const CURRENT = '1.2.3';
+    public const CURRENT = '1.3.0';
 
     public const PRODUCT = 'AVDBCMS';
 

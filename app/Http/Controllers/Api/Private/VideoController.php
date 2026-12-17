@@ -13,87 +13,191 @@ use App\Jobs\UploadToUpload18;
 use App\Models\Setting;
 use App\Models\Upload18Claim;
 use App\Models\Video;
+use App\Providers\RouteServiceProvider;
 use App\Services\Upload18Service;
-use App\Support\Upload18\BrowserUploadKey;
 use App\Support\Upload18\ClaimRefused;
 use App\Support\Upload18\GeneratedThumbnails;
-use App\Support\Upload18\ServerThumbnails;
+use App\Support\Upload18\NodeUploadSession;
+use App\Support\Upload18\Upload18Error;
 use App\Support\Upload18\Upload18Item;
 use App\Support\Upload18\Upload18Unavailable;
 use App\Support\Upload18\UploadClaims;
+use App\Support\Upload18\UploadMarker;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class VideoController
 {
+    /** Upload configs (each one mints a real Upload18 /directupload URL) a member may ask for per hour (ADDENDUM A2). */
+    private const CONFIG_MINTS_PER_HOUR = 30;
+
     /**
-     * Return Upload18 API config for direct browser upload. The browser gets a short-lived upload token in "apikey",
-     * never the site's key (BrowserUploadKey).
+     * MEDIA-15: the draft page polls createStatus() every 10 s (overlapping polls when one is slow) and the upload window
+     * polls getUploadStatus(); while Upload18 hangs, every such request that calls it holds a PHP worker for the call's
+     * whole timeout, and a small pool stops serving visitors. So a web poll asks Upload18 only when:
+     *  - Upload18 did not just fail another web poll (UPLOAD18_DOWN_FLAG, for UPLOAD18_DOWN_SECONDS, or as long as its
+     *    Retry-After asked, at most UPLOAD18_DOWN_MAX_SECONDS); meanwhile the poll answers what the site knows;
+     *  - for a draft: no other web request is checking a draft right now (WEB_CHECK_LOCK: at most one worker waits on
+     *    Upload18 for the draft pages), and this poll won the draft's check with one atomic update that moves its next
+     *    check WEB_CHECK_LEASE_SECONDS ahead (an overlapping poll of the same draft finds it not due). The real next
+     *    check is written once Upload18 answered (UploadClaims::settle() / waitForUpload18()).
+     * The scheduler's finisher is not held back by any of this: it has its own pass (PendingUploadFinisher).
+     */
+    private const WEB_CHECK_LEASE_SECONDS = 30;
+
+    private const WEB_CHECK_LOCK = 'upload18:web-draft-check';
+
+    private const WEB_CHECK_LOCK_SECONDS = 30;
+
+    private const UPLOAD18_DOWN_FLAG = 'upload18:web-polls-down';
+
+    private const UPLOAD18_DOWN_SECONDS = 30;
+
+    private const UPLOAD18_DOWN_MAX_SECONDS = 300;
+
+    /**
+     * The upload session for a member's browser (AVDBCMS 1.3.0, CONTRACT_130 §2). The browser never gets the site's key
+     * or a token: the server asks Upload18 for a signed storage-node upload URL (NodeUploadSession) that is not IP-bound
+     * and that the browser POSTs the file to directly. One marker is minted per call; the browser sends the file as
+     * "<marker>.<ext>" and nothing else (ADDENDUM A1: Upload18's public feed is searchable by name), so the server can
+     * always find the upload again (CONTRACT_130 §1). The route's auth, verified-email, upload-permission and quota checks
+     * (the "upload" policy) run before this; then a per-member limit of 30 configs per hour (RateLimiter key
+     * upload18-config:<user id>, ADDENDUM A2) is checked before anything is minted. Every mint is logged at info level
+     * with the member, the node host and the expiry only.
      */
     public function getUploadConfig(): JsonResponse
     {
-        if (!config('site.allow_uploads', true)) {
-            return response()->json(['error' => __('Uploads are currently disabled.')], 403);
+        if (! config('site.allow_uploads', true)) {
+            return $this->uploadConfigError(__('Uploads are currently disabled.'), 'uploads_disabled', 403);
         }
 
-        // Read from DB settings (admin panel) first, fall back to .env config
+        $rateKey = 'upload18-config:'.(int) Auth::id();
+
+        if (RateLimiter::tooManyAttempts($rateKey, self::CONFIG_MINTS_PER_HOUR)) {
+            $retryAfter = max(1, RateLimiter::availableIn($rateKey));
+
+            // The wait can be most of an hour: the member reads how long, in the same words as the shared upload limit
+            // (RouteServiceProvider::uploadConfigResponse()), so either refusal of the config reads the same.
+            return $this->uploadConfigError(RouteServiceProvider::waitMessage($retryAfter), 'rate_limited', 429, $retryAfter);
+        }
+
+        RateLimiter::hit($rateKey, 3600);
+
         $uploads = $this->uploadSettings();
-
-        $apiKey = $uploads['upload18_api_key'] ?? config('services.upload18.api_key', '');
-        $apiUrl = $uploads['upload18_api_url'] ?? config('services.upload18.api_url', 'https://upload18.org/api');
-        $cid = $uploads['upload18_default_cid'] ?? config('services.upload18.default_cid', '15');
-        $mycid = $uploads['upload18_default_mycid'] ?? config('services.upload18.default_mycid', '0');
-        $fid = $uploads['upload18_default_fid'] ?? config('services.upload18.default_fid', '18');
         $uploadSettings = UploadSettings::fromSettingsArray($uploads, UploadSettings::fromConfig());
-        $directAllowed = $this->directUploadAllowed();
-        $allowServerFallback = (bool) config('services.upload18.allow_server_fallback', false) || ! $directAllowed;
+        $service = $this->upload18();
+        $allowServerFallback = (bool) config('services.upload18.allow_server_fallback', false);
 
-        if (empty($apiKey)) {
-            return response()->json(['error' => __('Upload18 API key not configured.')], 500);
-        }
-
-        $payload = [
-            'upload_mode' => $directAllowed ? 'direct' : 'server',
-            'upload_url' => $directAllowed ? rtrim($apiUrl, '/') . '/upload' : null,
-            'server_chunk_url' => $allowServerFallback ? route('videos.upload18.chunk', [], false) : null,
-            'allow_server_fallback' => $allowServerFallback,
-            'direct_only' => $directAllowed && ! $allowServerFallback,
+        $base = [
+            'marker' => UploadMarker::generate(),
+            'file_field' => 'video',
+            'config_url' => route('videos.upload18.config', [], false),
             'status_url' => route('videos.upload18.status', [], false),
             // "Never lose a video": where the browser says Upload18 has the whole file (a private pending draft).
             'pending_url' => route('videos.upload18.pending', [], false),
-            'cid' => $cid,
-            'mycid' => $mycid,
-            'fid' => $fid,
-            'chunk_size' => $uploadSettings->chunkSizeMb * 1000 * 1000,
+            'server_chunk_url' => $allowServerFallback ? route('videos.upload18.chunk', [], false) : null,
             'server_chunk_size' => min(5 * 1000 * 1000, $uploadSettings->chunkSizeMb * 1000 * 1000),
             'chunk_size_mb' => $uploadSettings->chunkSizeMb,
             'thumbnail_count' => $uploadSettings->thumbnailCount,
         ];
 
-        if ($directAllowed) {
-            $credential = app(BrowserUploadKey::class)->issue((string) $payload['upload_url'], [
-                'cid' => $cid,
-                'mycid' => $mycid,
-                'fid' => $fid,
-            ]);
-
-            if ($credential === null) {
-                // Neither an upload token nor a key that is safe in a browser (a master key, or one that can edit or
-                // delete, never reaches a browser): the upload panel shows this.
-                return response()->json(['error' => __('Upload18 could not start the upload. Try again in a minute.')], 503);
+        if (! $service->hasKey()) {
+            if ($allowServerFallback) {
+                return response()->json($this->serverUploadPayload($base, $uploadSettings->chunkSizeMb));
             }
 
-            $payload['apikey'] = $credential['apikey'];
-            $payload['upload_url'] = $credential['upload_url'];
+            return $this->uploadConfigError(
+                (new Upload18Error(503, 'missing_api_key'))->memberMessage(),
+                'upload18_key',
+                503,
+            );
         }
 
-        return response()->json($payload);
+        try {
+            $session = NodeUploadSession::issue($service, $uploadSettings->chunkSizeMb * 1000 * 1000);
+        } catch (Upload18Unavailable $e) {
+            return $this->uploadConfigFromError($e, $allowServerFallback, $base, $uploadSettings->chunkSizeMb);
+        }
+
+        // ADDENDUM A2: the owner can follow every mint. Only the member, the node's host and the expiry: never the signed
+        // URL (its "key" query is a credential), the marker or the API key.
+        Log::info('Upload18 node upload URL minted.', [
+            'user_id' => (int) Auth::id(),
+            'node_host' => $session->nodeHost,
+            'expires_at' => $session->expiresAt,
+        ]);
+
+        return response()->json($base + [
+            'upload_mode' => 'node',
+            'upload_url' => $session->uploadUrl,
+            'upload_expires_at' => $session->expiresAt,
+            'chunk_size' => $session->chunkSize,
+            'max_chunk_size' => $session->maxChunkSize,
+            'allow_server_fallback' => $allowServerFallback,
+            'direct_only' => ! $allowServerFallback,
+        ]);
+    }
+
+    /** The server-fallback upload config (no node URL): the browser sends resumable chunks to this site. */
+    private function serverUploadPayload(array $base, int $chunkSizeMb): array
+    {
+        return $base + [
+            'upload_mode' => 'server',
+            'upload_url' => null,
+            'upload_expires_at' => null,
+            'chunk_size' => $chunkSizeMb * 1000 * 1000,
+            'max_chunk_size' => Upload18Service::HARD_CHUNK,
+            'allow_server_fallback' => true,
+            'direct_only' => false,
+        ];
+    }
+
+    /**
+     * Upload18 would not mint a node URL: fall back to the server path when the owner allowed it, else turn Upload18's
+     * reason into a member-safe error (the owner gets the detail in the log).
+     */
+    private function uploadConfigFromError(Upload18Unavailable $e, bool $allowServerFallback, array $base, int $chunkSizeMb): JsonResponse
+    {
+        $error = $e->error();
+
+        Log::warning('Upload18 direct upload config failed: '.$e->getMessage(), $error?->logContext() ?? []);
+
+        if ($allowServerFallback) {
+            return response()->json($this->serverUploadPayload($base, $chunkSizeMb));
+        }
+
+        if ($error !== null && $error->isKeyProblem()) {
+            return $this->uploadConfigError($error->memberMessage(), 'upload18_key', 503);
+        }
+
+        if ($error !== null && $error->isRetryable()) {
+            return $this->uploadConfigError($error->memberMessage(), 'upload18_busy', 503, $error->retryAfter);
+        }
+
+        return $this->uploadConfigError(
+            __('The video host is not available right now. Please try again in a minute.'),
+            'upload18_busy',
+            503,
+            $error?->retryAfter,
+        );
+    }
+
+    /** A member-safe upload config error (CONTRACT_130 §2 shape). */
+    private function uploadConfigError(string $message, string $code, int $status, ?int $retryAfter = null): JsonResponse
+    {
+        return response()->json([
+            'error' => $message,
+            'code' => $code,
+            'retry_after' => $retryAfter,
+        ], $status);
     }
 
     /**
@@ -226,6 +330,13 @@ class VideoController
         }
     }
 
+    /**
+     * The processing status of a member's upload (CONTRACT_130 §5). The browser asks by did (the node gave it one) or by
+     * marker (the node answered "assembling" without a did). The did is looked up directly with GET /uploadstatus; a marker
+     * is resolved to its real did first (only the member who announced it may ask). The 1.2.3 claims rules stay: a did
+     * belongs to its first claimant (S09), and the vid is revealed only to that member or a request that already brings it
+     * (R1B-027).
+     */
     public function getUploadStatus(Request $request): JsonResponse
     {
         if (! $this->directUploadAllowed()) {
@@ -235,33 +346,45 @@ class VideoController
         }
 
         $request->validate([
-            'did' => 'required|string|max:120',
-            'vid' => 'nullable|string|max:120',
+            'did' => ['nullable', 'string', 'max:120', 'regex:/^[A-Za-z0-9_-]+$/'],
+            'marker' => ['nullable', 'string', 'regex:/^avd[a-f0-9]{16}$/'],
+            'vid' => ['nullable', 'string', 'max:160', 'regex:/^[A-Za-z0-9_-]+$/'],
         ]);
 
-        $uploads = $this->uploadSettings();
-        if (empty($uploads['upload18_api_key'] ?? config('services.upload18.api_key', ''))) {
-            return response()->json(['error' => __('Upload18 API key not configured.')], 500);
+        if (! $this->upload18()->hasKey()) {
+            return response()->json(['error' => __('The video host is not configured yet.')], 503);
         }
 
-        $did = (string) $request->input('did');
+        $did = (string) $request->input('did', '');
+        $marker = (string) $request->input('marker', '');
 
-        try {
-            $listed = $this->upload18()->findVideoByDid($did, 50, 3);
-        } catch (\Throwable) {
+        if ($did === '' && UploadMarker::isValid($marker)) {
+            return $this->markerStatus($marker);
+        }
+
+        if ($did === '') {
+            return response()->json(['message' => __('A video id is required.')], 422);
+        }
+
+        // Upload18 just failed another web poll: answer at once instead of holding a worker for its timeout (MEDIA-15).
+        if ($this->upload18Down()) {
             return response()->json(['error' => __('Video processing status is not available.')], 502);
         }
 
-        $status = Upload18Service::statusFromVideo($listed);
+        try {
+            $status = $this->upload18()->uploadStatus($did);
+        } catch (Upload18Unavailable $e) {
+            $this->markUpload18Down($e->error()?->retryAfter);
 
-        $expectedVid = (string) $request->input('vid', '');
-        if ($expectedVid !== '' && $status['vid'] !== '' && $status['vid'] !== $expectedVid) {
-            return response()->json(['error' => __('Upload18 returned a different video ID.')], 409);
+            return response()->json(['error' => __('Video processing status is not available.')], 502);
         }
 
-        // A did belongs to the first member who claimed it, for good (security plan S09): not only for the 30 minutes
-        // of the cache claim below. The vid of this browser's upload answer counts as its evidence.
-        $item = $listed !== null ? Upload18Item::fromArray($listed) : null;
+        $item = $status['found'] ? Upload18Item::fromArray($status) : null;
+        $expectedVid = (string) $request->input('vid', '');
+
+        if ($expectedVid !== '' && $status['vid'] !== '' && ! hash_equals($status['vid'], $expectedVid)) {
+            return response()->json(['error' => __('Upload18 returned a different video ID.')], 409);
+        }
 
         if ($this->ownedByAnother($did, $item, ['vid' => $expectedVid])) {
             return response()->json([
@@ -269,13 +392,11 @@ class VideoController
             ], 403);
         }
 
-        // The vid plays the video: only for the member who holds this did, or for a request that brings it already
-        // (R1B-027, owner-approved 2026-10-27). Anybody else learns no vid and no length, and claims nothing.
         if (! $this->mayKnowVid($did, $item, $status, $expectedVid)) {
             return response()->json(array_merge($status, [
                 'ready' => false,
                 'vid' => '',
-                'duration' => null,
+                'play_url' => null,
                 'duration_seconds' => null,
             ]));
         }
@@ -283,6 +404,7 @@ class VideoController
         if ($status['found']) {
             $claimKey = $this->upload18ClaimKey($did);
             $claimedBy = Cache::get($claimKey);
+
             if ($claimedBy !== null && (int) $claimedBy !== (int) Auth::id()) {
                 return response()->json([
                     'message' => __('This Upload18 video is already claimed by another upload session.'),
@@ -298,6 +420,81 @@ class VideoController
         }
 
         return response()->json($status);
+    }
+
+    /**
+     * The status of an upload the member announced by its marker (the node had no did yet): resolve the marker to its real
+     * did if Upload18 lists it now, then answer as a did status; while the did is still unknown, answer "assembling".
+     */
+    private function markerStatus(string $marker): JsonResponse
+    {
+        $claim = UploadClaims::markerClaimFor((int) Auth::id(), $marker);
+
+        if ($claim === null) {
+            // Only the member who announced the marker may ask; nothing announced yet looks like "still assembling".
+            return response()->json($this->assemblingStatus());
+        }
+
+        if ($claim->isMarkerClaim()) {
+            // Upload18 just failed another web poll: "still assembling" at once (MEDIA-15), as when it does not answer.
+            if ($this->upload18Down()) {
+                return response()->json($this->assemblingStatus());
+            }
+
+            try {
+                $claim = app(UploadClaims::class)->resolveMarker($claim);
+            } catch (Upload18Unavailable $e) {
+                $this->markUpload18Down($e->error()?->retryAfter);
+
+                return response()->json($this->assemblingStatus());
+            }
+
+            if ($claim->isMarkerClaim()) {
+                return response()->json($this->assemblingStatus());
+            }
+        }
+
+        if ($claim->state === Upload18Claim::FAILED) {
+            return response()->json(array_merge($this->assemblingStatus(), [
+                'failed' => true,
+                'state' => 'failed',
+                'message' => UploadClaims::message((string) ($claim->error ?: 'failed')),
+            ]));
+        }
+
+        if ($this->upload18Down()) {
+            return response()->json($this->assemblingStatus());
+        }
+
+        try {
+            $status = $this->upload18()->uploadStatus((string) $claim->did);
+        } catch (Upload18Unavailable $e) {
+            $this->markUpload18Down($e->error()?->retryAfter);
+
+            return response()->json($this->assemblingStatus());
+        }
+
+        // The marker proves the upload is this member's, so the vid may be revealed.
+        return response()->json($status);
+    }
+
+    /** @return array<string, mixed> the "still assembling" status answer (no did yet) */
+    private function assemblingStatus(): array
+    {
+        return [
+            'found' => false,
+            'ready' => false,
+            'failed' => false,
+            'did' => '',
+            'vid' => '',
+            'play_url' => null,
+            'state' => 'assembling',
+            'pct' => null,
+            'eta_s' => null,
+            'zt' => '0',
+            'duration_seconds' => null,
+            'message' => null,
+        ];
     }
 
     /**
@@ -319,8 +516,9 @@ class VideoController
 
         try {
             $kept = app(UploadClaims::class)->announce(Auth::user(), [
-                'did' => (string) $data['did'],
+                'did' => (string) ($data['did'] ?? ''),
                 'vid' => (string) ($data['vid'] ?? ''),
+                'marker' => (string) ($data['marker'] ?? ''),
                 'filename' => (string) $data['filename'],
                 'size' => (int) $data['size'],
                 'duration' => isset($data['file_duration']) && (float) $data['file_duration'] > 0 ? (float) $data['file_duration'] : null,
@@ -364,6 +562,7 @@ class VideoController
         // "Retry finishing" after the 10-minute wait may carry no vid (the upload answer had none and no status check
         // said "ready"): the member's own kept draft is finished with the vid Upload18 lists; any other finish needs it.
         $vid = (string) ($data['vid'] ?? '');
+        $marker = (string) ($data['marker'] ?? '');
         $originalName = $data['filename'];
         $size = (int) $data['size'];
         $fileDuration = isset($data['file_duration']) && (float) $data['file_duration'] > 0 ? (float) $data['file_duration'] : null;
@@ -371,6 +570,16 @@ class VideoController
         $claims = app(UploadClaims::class);
 
         $claim = UploadClaims::forDid($did);
+
+        // A node upload the browser is finishing before its marker was resolved to a real did: its draft still holds the
+        // "pending:<marker>" placeholder, so it is not found by the did. completeClaim() resolves the marker itself.
+        if ($claim === null && UploadMarker::isValid($marker)) {
+            $markerClaim = UploadClaims::markerClaimFor((int) $user->id, $marker);
+
+            if ($markerClaim !== null) {
+                return $this->completeClaim($markerClaim, $data, $vid, $size, $fileDuration);
+            }
+        }
 
         if ($claim !== null && (int) $claim->user_id !== (int) $user->id
             && ! $claims->releaseIfBogus($claim, $claim->verified_at === null ? $claims->lookup($did) : null, ['vid' => $vid, 'size' => $size, 'duration' => $fileDuration])) {
@@ -436,15 +645,14 @@ class VideoController
         }
 
         try {
-            $listed = $this->upload18()->findVideoByDid($did, 50, 3);
-        } catch (\Throwable) {
+            $remoteStatus = $this->upload18()->uploadStatus($did);
+        } catch (Upload18Unavailable) {
             return $this->refused(new ClaimRefused(UploadClaims::UNAVAILABLE, 502));
         }
 
-        $remoteStatus = Upload18Service::statusFromVideo($listed);
-        $item = $listed !== null ? Upload18Item::fromArray($listed) : null;
+        $item = $remoteStatus['found'] ? Upload18Item::fromArray($remoteStatus) : null;
 
-        if ($item === null || !$remoteStatus['found'] || !$remoteStatus['ready'] || $remoteStatus['vid'] !== $vid) {
+        if ($item === null || ! $remoteStatus['found'] || ! $remoteStatus['ready'] || $remoteStatus['vid'] === '' || ! hash_equals($remoteStatus['vid'], $vid)) {
             return response()->json([
                 'message' => __('Upload18 has not finished processing this video yet. Please wait and retry.'),
                 'code' => UploadClaims::NOT_READY,
@@ -499,6 +707,23 @@ class VideoController
     private function completeClaim(Upload18Claim $claim, array $data, string $vid, int $size, ?float $fileDuration): JsonResponse
     {
         $user = Auth::user();
+
+        // A marker claim (the node had no did yet): find the real did by the marker before anything else.
+        if ($claim->isMarkerClaim()) {
+            try {
+                $claim = app(UploadClaims::class)->resolveMarker($claim);
+            } catch (Upload18Unavailable) {
+                return $this->refused(new ClaimRefused(UploadClaims::UNAVAILABLE, 502));
+            }
+
+            if ($claim->isMarkerClaim()) {
+                return response()->json([
+                    'message' => __('Upload18 has not finished processing this video yet. Please wait and retry.'),
+                    'code' => UploadClaims::NOT_READY,
+                ], 409);
+            }
+        }
+
         $did = $claim->did;
         $video = $claim->video_id ? Video::query()->find($claim->video_id) : null;
 
@@ -514,25 +739,17 @@ class VideoController
 
             return response()->json([
                 'message' => UploadClaims::message($code),
-                'code' => in_array($code, [UploadClaims::DUPLICATE, UploadClaims::MISMATCH, UploadClaims::VID_MISMATCH, UploadClaims::TOO_LONG], true) ? $code : 'failed',
+                'code' => in_array($code, [UploadClaims::DUPLICATE, UploadClaims::MISMATCH, UploadClaims::VID_MISMATCH, UploadClaims::TOO_LONG, UploadClaims::CLAIMED], true) ? $code : 'failed',
             ], 409);
         }
 
         try {
-            $listed = $this->upload18()->findVideoByDid($did, 50, 3);
-            $item = $listed !== null ? Upload18Item::fromArray($listed) : null;
-
-            // No longer among the newest 150 videos (a busy shared account): ask Upload18 for this one video by the vid
-            // of its upload answer, as the scheduler does. The answer counts only when it names this did.
-            $lookupVid = filled($claim->vid) ? (string) $claim->vid : $vid;
-
-            if ($item === null && $lookupVid !== '') {
-                $item = $this->upload18()->itemByVid($lookupVid, $did);
-            }
-        } catch (\Throwable) {
+            $status = $this->upload18()->uploadStatus($did);
+        } catch (Upload18Unavailable) {
             return $this->refused(new ClaimRefused(UploadClaims::UNAVAILABLE, 502));
         }
 
+        $item = $status['found'] ? Upload18Item::fromArray($status) : null;
         $remoteStatus = $item?->status() ?? Upload18Service::statusFromVideo(null);
 
         if ($item === null) {
@@ -772,71 +989,54 @@ class VideoController
     }
 
     /**
-     * Generate Upload18 thumbnails server-side without exposing stream URLs to browsers.
+     * Retired in 1.3.0 (CONTRACT_130 / DESIGN_130 §F): the Upload18 playback hosts are behind Cloudflare challenges and
+     * the HLS URLs are signed and bound to the viewer's IP, so the server can no longer capture frames from the stream.
+     * Thumbnails are made in the browser while uploading. The route answers 410 so an old client stops asking.
      */
     public function generateServerThumbnails(Request $request, Video $video): JsonResponse
     {
-        if (!$video->embed_code) {
-            return response()->json(['message' => __('No embed code found for this video.')], 404);
-        }
-
-        if (!$video->is_upload18) {
-            return response()->json(['message' => __('Server thumbnail fallback is only available for Upload18 videos.')], 422);
-        }
-
-        $uploadSettings = UploadSettings::fromConfig();
-        $count = max(1, min($uploadSettings->thumbnailCount, (int) $request->integer('count', $uploadSettings->thumbnailCount)));
-        $maxThumbnailBytes = $uploadSettings->maxThumbnailBytes();
-
-        $images = app(ServerThumbnails::class)->generate($video, $count, $maxThumbnailBytes);
-
-        if (count($images) === 0) {
-            return response()->json(['message' => __('Could not capture or generate thumbnails for this video.')], 422);
-        }
-
-        $generated = GeneratedThumbnails::replace($video, $images);
-
-        if (count($generated) === 0) {
-            return response()->json(['message' => __('Could not capture or generate thumbnails for this video.')], 422);
-        }
-
-        Upload18Claim::query()->where('video_id', $video->id)->update(['needs_thumbnails' => false]);
-
         return response()->json([
-            'success' => true,
-            'count' => count($generated),
-            'data' => $generated,
-            'source' => 'server',
-        ]);
+            'message' => __('Server thumbnails from the Upload18 stream are no longer available. Thumbnails are made in the browser while uploading.'),
+        ], 410);
     }
 
     /**
      * What the draft's page polls every 10 s. A draft still waiting for Upload18 is checked here too (at most once a
      * minute, like the scheduler), so it is finished while the member looks at it even on a host whose scheduler does
-     * not run.
+     * not run. Overlapping polls never ask Upload18 twice, and a slow Upload18 never holds more than one worker for the
+     * draft pages (leaseDraftCheck(), MEDIA-15).
      */
     public function createStatus(Video $video): JsonResponse
     {
         $claim = UploadClaims::pendingFor($video);
         $failedBecause = null;
+        $release = $claim !== null ? $this->leaseDraftCheck($claim) : null;
 
-        if ($claim !== null && ($claim->next_check_at === null || $claim->next_check_at->lte(now()))) {
+        if ($claim !== null && $release !== null) {
             $claims = app(UploadClaims::class);
 
             try {
-                $item = $this->upload18()->findItems([$claim->did], 50, 3)[$claim->did] ?? null;
-
-                // No longer among the newest listed videos: one detail call by the upload answer's vid (once a minute
-                // at most, like the scheduler).
-                if ($item === null && filled($claim->vid)) {
-                    $item = $this->upload18()->itemByVid((string) $claim->vid, (string) $claim->did);
+                // A marker claim (the node had no did yet): find the real did by the marker first, like the scheduler.
+                if ($claim->isMarkerClaim()) {
+                    $claim = $claims->resolveMarker($claim);
                 }
 
-                $claims->settle($claim, $item, $failedBecause);
-            } catch (Upload18Unavailable) {
-                $claims->waitForUpload18($claim);
+                if ($claim->state === Upload18Claim::PENDING && $claim->isMarkerClaim()) {
+                    if ($claims->markerUnresolved($claim) === 'failed') {
+                        $failedBecause = UploadClaims::NOT_FOUND;
+                    }
+                } elseif ($claim->state === Upload18Claim::PENDING) {
+                    $status = $this->upload18()->uploadStatus((string) $claim->did);
+                    $item = $status['found'] ? Upload18Item::fromArray($status) : null;
+                    $claims->settle($claim, $item, $failedBecause);
+                }
+            } catch (Upload18Unavailable $e) {
+                $this->markUpload18Down($e->error()?->retryAfter);
+                $claims->waitForUpload18($claim, $e->error()?->retryAfter);
             } catch (\Throwable $e) {
                 report($e);
+            } finally {
+                $release();
             }
 
             $video->refresh();
@@ -872,6 +1072,84 @@ class VideoController
         }
 
         return response()->json($answer);
+    }
+
+    /**
+     * Whether this poll of the draft's page may ask Upload18 about $claim now (MEDIA-15). Null: it may not (Upload18
+     * just failed a web poll, the draft is not due, another web request is checking a draft, or an overlapping poll of
+     * this draft won its check), and the page gets what the site knows. Otherwise the callback to call once done: it
+     * frees the one draft check web requests may run at a time. A cache without locks only loses that last limit; the
+     * draft's own atomic lease still lets one poll ask.
+     *
+     * @return (\Closure(): void)|null
+     */
+    private function leaseDraftCheck(Upload18Claim $claim): ?\Closure
+    {
+        if ($this->upload18Down() || ($claim->next_check_at !== null && $claim->next_check_at->isFuture())) {
+            return null;
+        }
+
+        $lock = null;
+
+        try {
+            $lock = Cache::lock(self::WEB_CHECK_LOCK, self::WEB_CHECK_LOCK_SECONDS);
+
+            if (! $lock->get()) {
+                return null;
+            }
+        } catch (\Throwable) {
+            $lock = null;
+        }
+
+        $release = static function () use ($lock): void {
+            try {
+                $lock?->release();
+            } catch (\Throwable) {
+                // The lock expires by itself after WEB_CHECK_LOCK_SECONDS.
+            }
+        };
+
+        try {
+            $leased = Upload18Claim::query()
+                ->whereKey($claim->getKey())
+                ->where('state', Upload18Claim::PENDING)
+                ->where(fn ($query) => $query->whereNull('next_check_at')->orWhere('next_check_at', '<=', now()))
+                ->update(['next_check_at' => now()->addSeconds(self::WEB_CHECK_LEASE_SECONDS)]) > 0;
+        } catch (\Throwable $e) {
+            // The page still gets what the site knows; the scheduler checks the draft.
+            report($e);
+            $leased = false;
+        }
+
+        if (! $leased) {
+            $release();
+
+            return null;
+        }
+
+        return $release;
+    }
+
+    /** Upload18 failed a web poll a moment ago (MEDIA-15): the polls answer what the site knows for now. */
+    private function upload18Down(): bool
+    {
+        try {
+            return (bool) Cache::get(self::UPLOAD18_DOWN_FLAG, false);
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /** Remember for a short while that Upload18 failed a web poll: as long as its Retry-After asked, within bounds. */
+    private function markUpload18Down(?int $retryAfter): void
+    {
+        $seconds = max(self::UPLOAD18_DOWN_SECONDS, min(self::UPLOAD18_DOWN_MAX_SECONDS, (int) ($retryAfter ?? 0)));
+
+        try {
+            Cache::put(self::UPLOAD18_DOWN_FLAG, true, $seconds);
+        } catch (\Throwable) {
+            // Without a cache the next poll simply asks Upload18 again.
+        }
     }
 
     public function delete(Video $video): Response

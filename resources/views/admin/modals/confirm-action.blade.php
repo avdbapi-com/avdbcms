@@ -98,8 +98,8 @@
             }
 
             // Store the message and show our modal instead
-            messageEl.textContent = msg || '{{ __("Are you sure?") }}';
-            titleEl.textContent   = '{{ __("Confirm action") }}';
+            messageEl.textContent = msg || @js(__('Are you sure?'));
+            titleEl.textContent   = @js(__('Confirm action'));
 
             // Find the form that triggered this confirm
             // The confirm() call happens inside onsubmit or onclick,
@@ -171,8 +171,8 @@
                     if (scope && scope.adminConfirm && scope.adminConfirm.action) {
                         const ac = scope.adminConfirm;
 
-                        titleEl.textContent   = ac.title || '{{ __("Confirm action") }}';
-                        messageEl.textContent = ac.warning || '{{ __("This action cannot be undone.") }}';
+                        titleEl.textContent   = ac.title || @js(__('Confirm action'));
+                        messageEl.textContent = ac.warning || @js(__('This action cannot be undone.'));
 
                         // Build and submit a form dynamically
                         submitBtn.onclick = function() {

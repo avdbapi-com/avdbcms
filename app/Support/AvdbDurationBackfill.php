@@ -265,6 +265,7 @@ final class AvdbDurationBackfill
                     '--limit='.$limit,
                     '--chunk='.$chunkSize,
                     '--until-empty',
+                    '--max-runtime=3600',
                     '--sleep=1',
                     '--retry-minutes=15',
                     '--watch-retries',

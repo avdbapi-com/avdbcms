@@ -258,7 +258,12 @@ class SeoService
 
     public function videoPlayerUrl(Video $video): string
     {
-        return $video->embed_url ?: route('video.embed', $video);
+        // ADDENDUM A10 (1.3.0): the video sitemap's player_loc and the JSON-LD embedUrl must be a STABLE address, so
+        // they point at the site's own embed page (route video.embed), never at $video->embed_url. Upload18's playback
+        // address rotates between anonymous domains, so a saved playback URL goes stale, and an imported video on a
+        // host the site has not learned yet resolves to null (no player at all). The embed page resolves the current
+        // player at render time and self-heals when Upload18 rotates its domain (IMPORTERS-10).
+        return route('video.embed', $video);
     }
 
     public function resolveVideoPath(string $path): ?Video

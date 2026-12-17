@@ -48,6 +48,23 @@ if (!is_dir($publicDir) || !is_file($realPublicIndex)) {
     exit;
 }
 
+// ── 0b. One-click update: reach the maintenance hook before any app code ──
+//    A one-click update swaps app/ and vendor/ first and the entry points (this file and public/index.php) last, so
+//    this still-running old root index.php would otherwise load the already-swapped pre-boot helpers below
+//    (App\Support\AaPanelRewrite, App\Support\SiteAddress). An incompatible signature across the release would then
+//    fatal every request mid-swap — including the Updates page's own swap POSTs that must reach the hook — stalling the
+//    swap with the site down (INSTALLER_UPDATER-9). The update's maintenance hook (storage/framework/maintenance.php)
+//    is marked by HookWriter::MARKER and reads only $_SERVER, $_POST and $_COOKIE (never the URI this file rewrites
+//    later), so requiring it here behaves exactly as it does from public/index.php: it answers and exits, or deletes
+//    itself once the swap is over and returns, after which normal handling resumes with the fully swapped new code.
+//    An owner's own `artisan down` (no marker) is left to public/index.php as before, so its secret-bypass and
+//    redirect, which read the normalised REQUEST_URI, keep working.
+$maintenanceHook = __DIR__ . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'framework' . DIRECTORY_SEPARATOR . 'maintenance.php';
+if (is_file($maintenanceHook)
+    && str_contains((string) @file_get_contents($maintenanceHook, false, null, 0, 512), 'AVDBCMS one-click update hook')) {
+    require $maintenanceHook;
+}
+
 // ── 1. Pre-boot auto-repair ──────────────────────────────────────────────
 //    Runs BEFORE Laravel boots. Fixes the most common deployment issues
 //    automatically so the user never needs to touch a terminal.

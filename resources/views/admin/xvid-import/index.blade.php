@@ -599,7 +599,7 @@
             <div class="tab-pane fade show active" id="runs-pane">
                 <div class="d-flex justify-content-between align-items-center mb-3">
                     <span class="text-muted small">{{ __('History of recent XVIDAPI imports') }}</span>
-                    <form method="POST" action="{{ route('admin.xvid-import.runs.clean-finished') }}" onsubmit="return confirm('{{ __('Clear all finished/cancelled run logs?') }}')">
+                    <form method="POST" action="{{ route('admin.xvid-import.runs.clean-finished') }}" onsubmit="return confirm(@js(__('Clear all finished/cancelled run logs?')))">
                         @csrf
                         <button type="submit" class="btn btn-sm btn-outline-secondary">
                             <i class="fa-solid fa-trash me-1"></i> {{ __('Clean Finished Runs') }}
@@ -746,7 +746,7 @@
                                                         <i class="fa-solid fa-pause"></i>
                                                     </button>
                                                 </form>
-                                                <form method="POST" action="{{ route('admin.xvid-import.schedules.destroy', $schedule) }}" class="d-inline" onsubmit="return confirm('{{ __('Delete schedule?') }}')">
+                                                <form method="POST" action="{{ route('admin.xvid-import.schedules.destroy', $schedule) }}" class="d-inline" onsubmit="return confirm(@js(__('Delete schedule?')))">
                                                     @csrf
                                                     @method('DELETE')
                                                     <button type="submit" class="btn btn-xs btn-outline-danger btn-sm" title="{{ __('Delete') }}">
@@ -1067,7 +1067,7 @@
 
     async function stopRun(runId) {
         if (!runId) return;
-        if (!confirm('{{ __("Cancel this import run?") }}')) return;
+        if (!confirm(@js(__('Cancel this import run?')))) return;
 
         try {
             const res = await fetch(`{{ url('/admin/xvid-import/runs') }}/${runId}/stop`, {
@@ -1094,7 +1094,7 @@
     }
 
     async function forceStopImports() {
-        if (!confirm('{{ __("Force stop all active XVIDAPI imports?") }}')) return;
+        if (!confirm(@js(__('Force stop all active XVIDAPI imports?')))) return;
         try {
             const res = await fetch('{{ route("admin.xvid-import.force-stop") }}', {
                 method: 'POST',
@@ -1112,7 +1112,7 @@
     }
 
     async function cleanAllXvidVideos() {
-        if (!confirm('{{ __("This will permanently delete ALL XVIDAPI imported videos, their tags, and thumbnails. Are you sure?") }}')) return;
+        if (!confirm(@js(__('This will permanently delete ALL XVIDAPI imported videos, their tags, and thumbnails. Are you sure?')))) return;
         try {
             const res = await fetch('{{ route("admin.xvid-import.clean") }}', {
                 method: 'POST',

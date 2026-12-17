@@ -14,6 +14,7 @@ use App\Parsers\LinkParser;
 use App\Parsers\Parser;
 use App\Parsers\TimeCodeParser;
 use App\Services\SeoService;
+use App\Support\Upload18\Upload18Playback;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Collection;
@@ -410,12 +411,18 @@ class Video extends Model implements Likeable, Reportable
         return Str::lower(trim($value));
     }
 
+    /**
+     * The address of the video's local file, or null when it has none: an Upload18 video (it plays in the frame), or a
+     * draft with neither an embed code nor a local file (a pending, failed or still uploading draft). Such a draft made
+     * route('video.file') throw "Missing required parameter" for its blank {video:file}, so its watch page (JSON-LD),
+     * the player API and the embed page answered HTTP 500 (MEDIA-5); they now read null and show that the source is not
+     * available.
+     */
     protected function fileUrl(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                // Upload18 videos don't have a local file URL
-                if ($this->embed_code) {
+            get: function (): ?string {
+                if (filled($this->embed_code) || blank($this->file)) {
                     return null;
                 }
 
@@ -425,42 +432,18 @@ class Video extends Model implements Likeable, Reportable
     }
 
     /**
-     * Get the Upload18 embed iframe URL.
+     * The address that plays this video in the iframe, or null when nothing should play.
+     *
+     * 1.3.0: App\Support\Upload18\Upload18Playback is the single builder. A bare Upload18 id/slug, or an
+     * Upload18 play address on any domain Upload18 has used, becomes the current playback domain
+     * (https://{host}/play/index/{id}); the player self-heals when Upload18 rotates that domain. Other
+     * providers (helvid.com, 321watch.workers.dev) and legacy Upload18 non-play links pass through unchanged.
+     * Anything else returns null — the 1.2.3 rule that an arbitrary address can never be put in the frame.
      */
     protected function embedUrl(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                if (empty($this->embed_code)) {
-                    return null;
-                }
-
-                $embedCode = trim((string) $this->embed_code);
-
-                // If embed_code is already a full URL, only render an approved
-                // Upload18 provider host. This keeps sandboxed provider frames
-                // from becoming an arbitrary same-origin script surface.
-                if (preg_match('#^https?://#i', $embedCode)) {
-                    $parts = parse_url($embedCode);
-                    $host = strtolower(rtrim((string) ($parts['host'] ?? ''), '.'));
-                    $allowedHosts = [
-                        'upload18.org', 'upload18.net', 'upload18.com', 'upload18.cc',
-                        'helvid.com', '321watch.workers.dev',
-                    ];
-                    $allowed = false;
-                    foreach ($allowedHosts as $allowedHost) {
-                        if ($host === $allowedHost || str_ends_with($host, '.'.$allowedHost)) {
-                            $allowed = true;
-                            break;
-                        }
-                    }
-
-                    return $allowed ? $embedCode : null;
-                }
-
-                // Legacy: embed_code is just a slug/ID
-                return "https://upload18.org/play/index/{$embedCode}";
-            }
+            get: fn (): ?string => Upload18Playback::embedUrl($this->embed_code)
         );
     }
 

@@ -531,6 +531,10 @@ class PreflightController
             ];
         }
 
+        // Upload18: does the saved key work from this server? (Member uploads go through it; upload18.to binds a key to a
+        // whitelist of public IPs.) Never "danger": a key not set up yet stops uploads but is no fault of the site.
+        $checks[] = ['category' => 'Runtime', 'label' => 'Upload18'] + $this->upload18Check();
+
         // Streaming: who sends the video files stored on this server, as the site really does it (SendFile).
         $checks[] = ['category' => 'Streaming', 'label' => __('Accelerator')] + $this->streamingCheck();
 
@@ -562,6 +566,38 @@ class PreflightController
         }
 
         return $checks;
+    }
+
+    /**
+     * The Upload18 line: does the saved key work from this server? Read from App\Http\Controllers\Admin\Upload18
+     * DiagnosticsController, the site's one store of Upload18's /keyinfo answer (a day for a working key), so no real
+     * network call runs here unless that answer is due, and then for four seconds at most. Never "danger": a key the
+     * owner has not set up yet stops member uploads but is no fault of the site, so it is a suggestion (warn), not a
+     * problem. A site that takes no uploads (Settings: member uploads off) needs no key at all - an import-only site plays
+     * by id - so it gets no warning, as Home asks its Upload18 check only while uploads are allowed (AdminController::
+     * probes()).
+     *
+     * @return array{severity: string, detail: string}
+     */
+    private function upload18Check(): array
+    {
+        if (! config('site.allow_uploads', true)) {
+            return ['severity' => 'ok', 'detail' => __('Member uploads are off: no Upload18 key is needed.')];
+        }
+
+        try {
+            $card = Upload18DiagnosticsController::cardMessage(
+                Upload18DiagnosticsController::connection(new \App\Services\Upload18Service())
+            );
+
+            return match ($card['tone']) {
+                'ok' => ['severity' => 'ok', 'detail' => __('Connected. Upload18 accepts this restricted key (Upload + Read), so member uploads can run.')],
+                'warn' => ['severity' => 'warn', 'detail' => $card['message'] ?? Upload18DiagnosticsController::problemsText($card['problems'])],
+                default => ['severity' => 'warn', 'detail' => __('Upload18 did not answer the last check. Open Settings > Videos & uploads and press "Check connection".')],
+            };
+        } catch (Throwable $e) {
+            return ['severity' => 'warn', 'detail' => __('The Upload18 connection could not be checked: :err', ['err' => $e->getMessage()])];
+        }
     }
 
     /**

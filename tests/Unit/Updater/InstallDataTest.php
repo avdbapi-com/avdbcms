@@ -43,10 +43,12 @@ class InstallDataTest extends TestCase
     {
         InstallData::$shippedHashes = null;
 
-        $this->assertCount(8, InstallData::SHIPPED);
+        $this->assertCount(9, InstallData::SHIPPED);
         // 1.2.2 (a3c3b24a...) and 1.2.0 = 1.2.1 (3e938eec...): the copies with the retired Upload18 key.
         $this->assertContains('a3c3b24acda63fe3ca75ee1d622a18b7e4fa77234887fbc781982a6383ddf829', InstallData::SHIPPED);
         $this->assertContains('3e938eec8a2dbb17dab7c8204c44171fc610fd4cb1d633f8a1612049232dc136', InstallData::SHIPPED);
+        // 1.2.3 (7f4d46ae...): the copy with Upload18's old address and the shared "AVDBCMS public download" key.
+        $this->assertContains('7f4d46ae2f6273da9f78b860f6285ba90e2c4f615bf7a0ef0296609b5b95eb40', InstallData::SHIPPED);
         $this->assertFalse(InstallData::shipped(self::OLD));
     }
 

@@ -735,8 +735,8 @@
     <link rel="manifest" href="{{ site_browser_path('/manifest.json') }}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="preconnect" href="https://upload18.org">
-    <link rel="dns-prefetch" href="https://upload18.org">
+    {{-- 1.3.0: no browser request goes to the Upload18 API any more, so it is not preconnected here. The Upload18
+         playback domain rotates and is only used on a watch page, so its hint lives in videos/show.blade.php. --}}
     <link rel="preconnect" href="https://helvid.com" crossorigin>
     <link rel="dns-prefetch" href="https://helvid.com">
     @php

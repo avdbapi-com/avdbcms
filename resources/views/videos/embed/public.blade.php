@@ -8,6 +8,7 @@
         ? (bool) $languageConfig['rtl']
         : in_array($baseLocale, ['ar', 'fa', 'he', 'ur'], true);
 @endphp
+<!DOCTYPE html>
 <html lang="{{ $locale }}" dir="{{ $isRtl ? 'rtl' : 'ltr' }}">
 <head>
     <meta charset="utf-8">
@@ -68,8 +69,8 @@
     <div id="player" class="w-100 h-100 position-relative" @mouseover="title = true" @mouseleave="title = !mediaIsPlaying()">
         <div id="background" class="w-100 h-100" x-show.important="player" x-cloak></div>
         <div class="position-absolute top-0 right-0 w-100 h-100 bg-dark bg-opacity-25"></div>
-        <button class="position-absolute top-50 start-50 translate-middle bg-transparent text-decoration-none" @click="player = false" x-show.important="!share && player" x-cloak>
-            <i class="fa-solid fa-play-circle fa-4x text-white"></i>
+        <button class="position-absolute top-50 start-50 translate-middle bg-transparent text-decoration-none" @click="player = false" x-show.important="!share && player" x-cloak aria-label="{{ __('Play') }}">
+            <i class="fa-solid fa-play-circle fa-4x text-white" aria-hidden="true"></i>
         </button>
         <div class="position-absolute w-100 top-0 d-flex justify-content-between align-items-center p-3 z-1" x-show.important="!share && title" x-cloak>
             <div class="d-flex gap-2 align-items-center">
@@ -113,22 +114,22 @@
         </a>
     </div>
     <div x-show.important="share" x-cloak class="position-absolute top-0 right-0 w-100 h-100 bg-dark bg-opacity-75 d-flex align-items-center justify-content-center">
-        <button class="bg-transparent" @click="share = false">
-            <i class="fa-solid fa-xmark text-white position-absolute top-0 left-95 mt-3"></i>
+        <button class="bg-transparent" @click="share = false" aria-label="{{ __('Close') }}">
+            <i class="fa-solid fa-xmark text-white position-absolute top-0 left-95 mt-3" aria-hidden="true"></i>
         </button>
         <div class="text-white text-center z-1">
             <p class="fs-5">{{__('Share')}}</p>
             <a href="{{$video->route}}" class="fs-5 text-decoration-none text-white">{{$video->route}}</a>
             <div class="d-flex flex-wrap justify-content-center mt-3" style="row-gap: 1rem !important;">
-                <a target="_blank" href="https://www.facebook.com/share.php?u={{$video->route}}" class="fa-stack fa-2x" style="font-size: 1.6em">
+                <a target="_blank" href="https://www.facebook.com/share.php?u={{ rawurlencode($video->route) }}" class="fa-stack fa-2x" style="font-size: 1.6em">
                     <i class="fa fa-circle fa-stack-2x" style="color: #3A5997;"></i>
                     <i class="fa-brands fa-facebook fa-stack-1x fa-inverse"></i>
                 </a>
-                <a target="_blank" href="https://api.whatsapp.com/send/?text={{$video->route}}&type=custom_url&app_absent=0" class="fa-stack fa-2x" style="font-size: 1.6em">
+                <a target="_blank" href="https://api.whatsapp.com/send/?text={{ rawurlencode($video->route) }}&type=custom_url&app_absent=0" class="fa-stack fa-2x" style="font-size: 1.6em">
                     <i class="fa fa-circle fa-stack-2x" style="color: #22D365;"></i>
                     <i class="fa-brands fa-whatsapp fa-stack-1x fa-inverse"></i>
                 </a>
-                <a target="_blank" href="https://twitter.com/share?text={{$video->title}}&url={{$video->route}}" class="fa-stack fa-2x" style="font-size: 1.6em">
+                <a target="_blank" href="https://twitter.com/share?text={{ rawurlencode($video->title) }}&url={{ rawurlencode($video->route) }}" class="fa-stack fa-2x" style="font-size: 1.6em">
                     <i class="fa fa-circle fa-stack-2x" style="color: #1EA1F1;"></i>
                     <i class="fa-brands fa-twitter fa-stack-1x fa-inverse"></i>
                 </a>

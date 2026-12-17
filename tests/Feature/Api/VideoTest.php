@@ -115,7 +115,7 @@ class VideoTest extends TestCase
         $this->getJson(route('videos.player', ['video' => $video->uuid]))
             ->assertOk()
             ->assertJsonPath('is_upload18', true)
-            ->assertJsonPath('embed_url', 'https://upload18.org/play/index/slow-test');
+            ->assertJsonPath('embed_url', 'https://playrandom.click/play/index/slow-test');
 
         Http::assertNothingSent();
     }

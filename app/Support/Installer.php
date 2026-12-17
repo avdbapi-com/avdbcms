@@ -58,6 +58,15 @@ class Installer
     /** The step of the installation this process is doing (read by the migration listener, listenForMigrations()). */
     private static ?\stdClass $migrationSlice = null;
 
+    /**
+     * Backup-mode migrations that failed during this install, kept across requests in the run's migrate.failed so a
+     * bad or slow change is tried once and then skipped by pendingMigrationFiles(), never re-run every time the
+     * installer resumes (INSTALLER_UPDATER-8). Keyed migration name => a short error summary.
+     *
+     * @var array<string, string>
+     */
+    private array $failedMigrations = [];
+
     /** The event dispatcher the migration listener is registered on. */
     private static ?\WeakReference $listeningOn = null;
 
@@ -808,7 +817,7 @@ CONF,
             // field stays empty and the administrator's e-mail is used (R1-015).
             'mail_from_address' => self::realFromAddress((string) RuntimeEnv::get('MAIL_FROM_ADDRESS', '')),
             'upload18_api_key' => (string) RuntimeEnv::get('UPLOAD18_API_KEY', ''),
-            'upload18_api_url' => (string) RuntimeEnv::get('UPLOAD18_API_URL', 'https://upload18.org/api'),
+            'upload18_api_url' => \App\Support\Upload18\Upload18Hosts::normalizeApiUrl(RuntimeEnv::get('UPLOAD18_API_URL', \App\Support\Upload18\Upload18Hosts::API_URL)),
             'upload18_default_cid' => (string) RuntimeEnv::get('UPLOAD18_DEFAULT_CID', '15'),
             'upload18_default_mycid' => (string) RuntimeEnv::get('UPLOAD18_DEFAULT_MYCID', '0'),
             'upload18_default_fid' => (string) RuntimeEnv::get('UPLOAD18_DEFAULT_FID', '18'),
@@ -1329,7 +1338,7 @@ CONF,
         }
 
         $managed = implode(PHP_EOL, [
-            '; AVDBClip installer recommendations',
+            '; AVDBCMS installer recommendations',
             'memory_limit=512M',
             'upload_max_filesize=256M',
             'post_max_size=260M',
@@ -1338,16 +1347,18 @@ CONF,
         ]);
 
         $content = is_file($path) ? (string) file_get_contents($path) : '';
-        $start = '; >>> AVDBClip installer';
-        $end = '; <<< AVDBClip installer';
+        $start = '; >>> AVDBCMS installer';
+        $end = '; <<< AVDBCMS installer';
         $block = $start.PHP_EOL.$managed.PHP_EOL.$end;
 
-        if (str_contains($content, $start) && str_contains($content, $end)) {
-            $content = preg_replace(
-                '/'.preg_quote($start, '/').'.*?'.preg_quote($end, '/').'/s',
-                $block,
-                $content
-            ) ?? $content;
+        // OPS_DOCS-6: update a managed block already in the file in place, matching the current "AVDBCMS" markers and
+        // the older "AVDBClip" markers a 1.2.0-1.2.3 install wrote, so a re-run never leaves the old block behind and
+        // appends a second copy with the same settings. preg_replace_callback keeps the block literal (no $/\ in the
+        // replacement is treated as a backreference).
+        $blockPattern = '/; >>> AVDB(?:CMS|Clip) installer.*?; <<< AVDB(?:CMS|Clip) installer/s';
+
+        if (preg_match($blockPattern, $content) === 1) {
+            $content = preg_replace_callback($blockPattern, static fn (): string => $block, $content) ?? $content;
         } else {
             $content = rtrim($content).($content === '' ? '' : PHP_EOL.PHP_EOL).$block;
         }
@@ -2228,6 +2239,7 @@ CONF,
     private function jobMigrate(InstallRun $run, float $reserve): bool
     {
         $this->listenForMigrations();
+        $this->failedMigrations = (array) (((array) $run->get('migrate', []))['failed'] ?? []);
         $migrate = (array) $run->get('migrate', []) + ['total' => null, 'done' => 0];
 
         if ($migrate['total'] === null) {
@@ -2261,21 +2273,40 @@ CONF,
             $run->save();
         };
         self::$migrationSlice = $slice;
-        $failed = null;
+        $backup = $run->get('mode') === 'backup';
+        $done = true;
 
         try {
-            Artisan::call('migrate', ['--force' => true]);
-            $done = true;
+            if ($backup) {
+                // Backup mode imports an owner's own database dump, where some of this version's migrations can fail
+                // (for example a table the dump already has that the migrations table does not record). Run the pending
+                // migrations ONE AT A TIME so a single failure does not stop every later migration from running
+                // (INSTALLER_UPDATER-8): a single Artisan::call('migrate') stops at the first failure, leaving the rest
+                // of this version's changes unapplied while the install reports success. Record the ones that fail and
+                // carry on; the next request picks up where a time-out left off.
+                foreach ($this->pendingMigrationFiles() as $name => $file) {
+                    try {
+                        Artisan::call('migrate', ['--force' => true, '--path' => [$file], '--realpath' => true]);
+                    } catch (InstallPaused) {
+                        $done = false;
+
+                        break;
+                    } catch (Throwable $e) {
+                        report($e);
+                        // Remember the failure in the run so pendingMigrationFiles() skips it on the next request: a bad or
+                        // slow change is tried once and then left alone, never re-run every time the installer resumes.
+                        $this->failedMigrations[$name] = Str::limit(class_basename($e).': '.$e->getMessage(), 180);
+                        $m = (array) $run->get('migrate', []);
+                        $m['failed'] = $this->failedMigrations;
+                        $run->set('migrate', $m);
+                        $run->save();
+                    }
+                }
+            } else {
+                Artisan::call('migrate', ['--force' => true]);
+            }
         } catch (InstallPaused) {
             $done = false;
-        } catch (Throwable $e) {
-            if ($run->get('mode') !== 'backup') {
-                throw $e;
-            }
-
-            report($e);
-            $failed = $e;
-            $done = true;
         } finally {
             self::$migrationSlice = null;
         }
@@ -2283,7 +2314,7 @@ CONF,
         $migrate = (array) $run->get('migrate', []);
         $migrate['done'] = max(0, (int) ($migrate['total'] ?? 0) - $this->pendingMigrationCount());
 
-        if (is_array($slice->last) && $failed === null) {
+        if (is_array($slice->last) && $this->failedMigrations === []) {
             // the last change of this request (no next one started after it)
             $slow = (array) ($migrate['slowest'] ?? []);
             $slow[$slice->last[0]] = round(microtime(true) - $slice->last[1], 2);
@@ -2293,12 +2324,16 @@ CONF,
 
         $run->set('migrate', $migrate);
 
-        if ($done && $run->get('mode') === 'backup') {
-            if ($failed === null) {
+        if ($done && $backup) {
+            if ($this->failedMigrations === []) {
                 $run->message('Database schema migrations synchronized.');
             } else {
-                $run->note('Some database changes of this version could not be applied to the imported backup ('
-                    .Str::limit(class_basename($failed).': '.$failed->getMessage(), 200).'). The site works; run "php artisan migrate" later or ask for help in the Telegram group.');
+                // Name every migration skipped across the whole install (INSTALLER_UPDATER-8), with the first error for
+                // a quick clue; each was tried once and then skipped, so the install never loops on it.
+                $first = (string) reset($this->failedMigrations);
+                $run->note('Some database changes of this version could not be applied to the imported backup and were skipped ('
+                    .count($this->failedMigrations).': '.Str::limit(implode(', ', array_keys($this->failedMigrations)), 200).'). The first error was '
+                    .Str::limit($first, 160).'. The site works; run "php artisan migrate" later or ask for help in the Telegram group.');
             }
         }
 
@@ -2317,6 +2352,27 @@ CONF,
             return count(array_diff(array_keys($files), $ran));
         } catch (Throwable) {
             return 0;
+        }
+    }
+
+    /**
+     * The pending migration files on the database the installation works on, name => absolute path, in the order they
+     * run. Empty when the database cannot tell (the caller then runs nothing). Mirrors pendingMigrationCount()'s query,
+     * so backup mode can run them one at a time (INSTALLER_UPDATER-8).
+     *
+     * @return array<string, string>
+     */
+    private function pendingMigrationFiles(): array
+    {
+        try {
+            $migrator = app('migrator');
+            $files = $migrator->getMigrationFiles(array_merge([database_path('migrations')], $migrator->paths()));
+            $repository = $migrator->getRepository();
+            $ran = $repository->repositoryExists() ? $repository->getRan() : [];
+
+            return array_diff_key($files, array_flip($ran), $this->failedMigrations);
+        } catch (Throwable) {
+            return [];
         }
     }
 
@@ -3167,16 +3223,22 @@ CONF,
 
         $run?->set('mail_filled', $filled);
 
-        // Keep the Upload18 key bundled in the seed unless the installer environment supplies one;
-        // admins can change it at any time in Settings -> Uploads.
+        // AVDBCMS 1.3.0 ships no Upload18 key (Upload18 binds every key to the IP whitelist of one site's servers): a key in
+        // the installer's environment (UPLOAD18_API_KEY) is stored, otherwise the field keeps what the database holds (empty
+        // on a new site, an imported backup's own key). Admins change it at any time in Settings > Videos & uploads.
         $upload18Key = $this->runtimeEnvString('UPLOAD18_API_KEY');
         if ($upload18Key !== '') {
             Setting::set('upload18_api_key', $upload18Key, 'uploads');
         }
-        Setting::set('upload18_api_url', $this->runtimeEnvString('UPLOAD18_API_URL', 'https://upload18.org/api'), 'uploads');
+        // A .env copied from an earlier .env.example still says https://upload18.org/api: Upload18's own addresses become
+        // https://upload18.to/api, an owner's own (a proxy) stays.
+        Setting::set('upload18_api_url', \App\Support\Upload18\Upload18Hosts::normalizeApiUrl($this->runtimeEnvString('UPLOAD18_API_URL', \App\Support\Upload18\Upload18Hosts::API_URL)), 'uploads');
         Setting::set('upload18_default_cid', $this->runtimeEnvString('UPLOAD18_DEFAULT_CID', '15'), 'uploads');
         Setting::set('upload18_default_mycid', $this->runtimeEnvString('UPLOAD18_DEFAULT_MYCID', '0'), 'uploads');
         Setting::set('upload18_default_fid', $this->runtimeEnvString('UPLOAD18_DEFAULT_FID', '18'), 'uploads');
+        // The two 1.3.0 options .env.example offers, in the form the admin card stores them (the stored row wins at runtime).
+        Setting::set('upload18_force_ipv4', \App\Support\Upload18\EnvOptions::forceIpv4($this->runtimeEnvString('UPLOAD18_FORCE_IPV4', 'false')), 'uploads');
+        Setting::set('upload18_folder_id', \App\Support\Upload18\EnvOptions::folderId($this->runtimeEnvString('UPLOAD18_FOLDER_ID', '0')), 'uploads');
 
         Cache::flush();
     }
@@ -3188,14 +3250,14 @@ CONF,
     }
 
     /**
-     * "Run migrations and seeders" starts with the Upload18 key of the bundled SQL backup (R1-013): the seeders store
-     * none, so a member's upload stopped at once ("Upload18 API key not configured") while the admin card promised the
-     * shared key. The key is the one the package ships, read from its install data (database/install/example.sql,
-     * which "Import SQL backup" imports) by App\Support\Upload18\BundledKey: never a key written in code; without
-     * usable install data nothing is stored, as before. Only this mode: its database was empty before the migrations,
-     * so no key there (no row, or the seeders' empty one) is anybody's choice. An imported backup keeps what it holds,
-     * also an Upload18 key its owner left empty on purpose. A key in the installer's environment (UPLOAD18_API_KEY)
-     * still wins: writeCoreSettings() stores it afterwards.
+     * "Run migrations and seeders" starts with the Upload18 key the package ships, if any (R1-013), asked from
+     * App\Support\Upload18\BundledKey: never a key written in code. AVDBCMS 1.3.0 ships none (BundledKey::shippedKey()
+     * is null: Upload18 binds every key to the IP whitelist of one site's servers, so a shared key cannot work), so
+     * nothing is stored and the owner pastes their own restricted key in Settings > Videos & uploads; the step stays so
+     * both install modes keep asking the one place. Only this mode: its database was empty before the migrations, so no
+     * key there (no row, or the seeders' empty one) is anybody's choice. An imported backup keeps what it holds, also an
+     * Upload18 key its owner left empty on purpose. A key in the installer's environment (UPLOAD18_API_KEY) still wins:
+     * writeCoreSettings() stores it afterwards.
      */
     private function applyShippedUpload18Key(): void
     {

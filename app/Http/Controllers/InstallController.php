@@ -595,7 +595,7 @@ class InstallController implements HasMiddleware
                 'mail_encryption' => '',
                 'mail_from_address' => '',
                 'upload18_api_key' => '',
-                'upload18_api_url' => 'https://upload18.org/api',
+                'upload18_api_url' => \App\Support\Upload18\Upload18Hosts::API_URL,
                 'upload18_default_cid' => '15',
                 'upload18_default_mycid' => '0',
                 'upload18_default_fid' => '18',

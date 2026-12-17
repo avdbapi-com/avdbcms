@@ -7,16 +7,15 @@ use Illuminate\Console\Command;
 
 /**
  * "Never lose a video": finishes the uploads whose page was closed while Upload18 processed them (the members' pending
- * drafts). The scheduler runs it as two tasks (App\Console\Kernel), each only while it has work:
- *  - every minute, one short pass for all due drafts (no sleeping, a few Upload18 list calls for all of them);
- *  - every minute with --thumbnails, server thumbnails for one finished draft whose browser sent none (this can take
- *    minutes, so the check of the other drafts never waits for it).
+ * drafts). The scheduler runs the minute task only while it has work: one short pass for all due drafts (no sleeping, one
+ * or two Upload18 calls per draft). The --thumbnails task is retired in 1.3.0 (server thumbnails from the Upload18 stream
+ * are no longer possible); it is kept as a no-op so an existing crontab entry still exits cleanly.
  */
 class FinishPendingUploads extends Command
 {
     protected $signature = 'upload18:finish-pending
         {--seconds=50 : Start no new check after this many seconds}
-        {--thumbnails : Make server thumbnails for one finished upload whose browser sent none, instead of the checks}';
+        {--thumbnails : Retired in 1.3.0 (no-op): server thumbnails from the Upload18 stream are no longer possible}';
 
     protected $description = 'Finish member uploads that Upload18 completed after the upload page was closed';
 
@@ -24,9 +23,8 @@ class FinishPendingUploads extends Command
     {
         if ($this->option('thumbnails')) {
             $this->line(sprintf(
-                '[%s] upload18:finish-pending --thumbnails: %d thumbnails',
-                now()->toDateTimeString(),
-                $finisher->thumbnails()
+                '[%s] upload18:finish-pending --thumbnails: retired in 1.3.0 (server stream thumbnails are no longer possible); nothing to do',
+                now()->toDateTimeString()
             ));
 
             return self::SUCCESS;

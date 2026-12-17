@@ -2625,7 +2625,7 @@
     }
 
     async function cleanAllVideos() {
-        if (!confirm('{{ __("This will permanently delete ALL AVDB imported videos, their tags, and thumbnails. Are you sure?") }}')) return;
+        if (!confirm(@js(__('This will permanently delete ALL AVDB imported videos, their tags, and thumbnails. Are you sure?')))) return;
 
         log(tt('cleaning'));
         try {

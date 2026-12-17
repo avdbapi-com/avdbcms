@@ -165,14 +165,17 @@ class BackendContractHardeningTest extends TestCase
             ->assertStatus(409)
             ->assertJsonPath('code', 'status_required');
 
-        // Another member's status check of the same Upload18 video does not count for this member.
+        // Another member's status check of the same Upload18 video does not count for this member. The status check now
+        // looks the did up directly (GET /uploadstatus?did=), which answers the flat status object.
         config(['services.upload18.api_key' => 'server-only-key']);
-        Http::fake([
-            '*' => Http::response([
-                'data' => [['id' => 'unclaimed-did', 'vid' => 'unclaimed-vid', 'zt' => '2', 'duration' => '1:00']],
-                'total_page' => 1,
-            ]),
-        ]);
+        $item = ['id' => 'unclaimed-did', 'vid' => 'unclaimed-vid', 'zt' => '2', 'size_bytes' => 1024, 'duration' => '1:00'];
+        Http::fake(function (HttpRequest $request) use ($item) {
+            if (str_contains($request->url(), '/uploadstatus')) {
+                return Http::response(['status' => 'success'] + $item);
+            }
+
+            return Http::response(['status' => 'success', 'data' => [$item], 'total_page' => 1]);
+        });
 
         $this->actingAs(User::factory()->create())
             ->getJson(route('videos.upload18.status', ['did' => 'unclaimed-did', 'vid' => 'unclaimed-vid']))
@@ -246,17 +249,16 @@ class BackendContractHardeningTest extends TestCase
         // The status check needs the site's Upload18 key: set it here instead of relying on a key in the machine's .env.
         config(['services.upload18.api_key' => 'server-only-key']);
 
-        Http::fake([
-            '*' => Http::response([
-                'data' => [[
-                    'id' => 'claimed-did',
-                    'vid' => 'claimed-vid',
-                    'zt' => '2',
-                    'duration' => '1:00',
-                ]],
-                'total_page' => 1,
-            ]),
-        ]);
+        // The status check looks the did up directly (GET /uploadstatus?did=, the flat status object); the announce still
+        // confirms the claim against the account's listing (GET /myvideo, which carries the stored file's size).
+        $item = ['id' => 'claimed-did', 'vid' => 'claimed-vid', 'zt' => '2', 'size_bytes' => 1024, 'duration' => '1:00'];
+        Http::fake(function (HttpRequest $request) use ($item) {
+            if (str_contains($request->url(), '/uploadstatus')) {
+                return Http::response(['status' => 'success'] + $item);
+            }
+
+            return Http::response(['status' => 'success', 'data' => [$item], 'total_page' => 1]);
+        });
 
         $owner = User::factory()->create(['is_admin' => true]);
         $other = User::factory()->create(['is_admin' => true]);
@@ -281,7 +283,7 @@ class BackendContractHardeningTest extends TestCase
             ->assertForbidden();
     }
 
-    public function test_regular_upload_config_uses_direct_flow_without_exposing_provider_key(): void
+    public function test_regular_upload_config_uses_node_flow_without_exposing_provider_key(): void
     {
         config([
             'services.upload18.api_key' => 'server-only-key',
@@ -289,23 +291,25 @@ class BackendContractHardeningTest extends TestCase
         ]);
 
         Http::fake([
-            '*/uploadtoken' => Http::response(['status' => 'success', 'upload_token' => 'u18t_member.token']),
-            '*/myvideo*' => Http::response(['data' => [], 'total_page' => 1]),
+            '*/directupload' => Http::response(['status' => 'success', 'data' => ['upload_url' => 'https://node.upload18.test/u?key=signed', 'expires_at' => null]]),
+            '*/uploadstatus*' => Http::response(['status' => 'error', 'error_code' => 'video_not_found'], 404),
+            '*/myvideo*' => Http::response(['status' => 'success', 'data' => [], 'total_page' => 1]),
         ]);
 
         $user = User::factory()->create();
 
-        // Members upload straight to Upload18 (owner decision, 2026-09-28: a member's file never goes through this
-        // server). 1.2.3: their browser gets a short-lived upload token in "apikey" when Upload18 mints one (the only
-        // fallback, a restricted Upload + Read key, is covered by Upload18BrowserTokenTest).
+        // Members upload straight to an Upload18 storage node (owner decision, 2026-09-28: a member's file never goes
+        // through this server). 1.3.0: the server mints a signed node URL and hands only that URL to the browser — never
+        // the site's key or an upload token (CONTRACT_130 §2).
         $response = $this->actingAs($user)
             ->getJson(route('videos.upload18.config'))
             ->assertOk()
-            ->assertJsonPath('upload_mode', 'direct')
+            ->assertJsonPath('upload_mode', 'node')
             ->assertJsonPath('allow_server_fallback', false)
             ->assertJsonPath('direct_only', true)
             ->assertJsonPath('server_chunk_url', null)
-            ->assertJsonPath('apikey', 'u18t_member.token');
+            ->assertJsonPath('upload_url', 'https://node.upload18.test/u?key=signed')
+            ->assertJsonMissingPath('apikey');
 
         $this->assertStringNotContainsString('server-only-key', $response->getContent());
 
@@ -317,14 +321,14 @@ class BackendContractHardeningTest extends TestCase
             ->assertJsonPath('found', false);
 
         $this->assertStringNotContainsString('server-only-key', $status->getContent());
-        Http::assertSent(fn (HttpRequest $request): bool => str_contains($request->url(), '/myvideo')
+        Http::assertSent(fn (HttpRequest $request): bool => str_contains($request->url(), '/uploadstatus')
             && $request->hasHeader('Authorization', 'Bearer server-only-key')
             && ! str_contains($request->url(), 'server-only-key'));
         Http::assertNotSent(fn (HttpRequest $request): bool => str_contains($request->url(), 'server-only-key')
             || str_contains((string) $request->body(), 'server-only-key'));
     }
 
-    public function test_regular_upload_never_gets_the_provider_key_with_environment_override(): void
+    public function test_regular_upload_never_gets_the_provider_key_with_the_server_fallback_setting(): void
     {
         config([
             'services.upload18.api_key' => 'server-only-key',
@@ -332,38 +336,33 @@ class BackendContractHardeningTest extends TestCase
         ]);
 
         Http::fake([
-            '*/uploadtoken' => Http::response(['status' => 'success', 'upload_token' => 'u18t_member.token']),
+            '*/directupload' => Http::response(['status' => 'success', 'data' => ['upload_url' => 'https://node.upload18.test/u?key=signed', 'expires_at' => null]]),
         ]);
 
-        // No environment switch puts the site's key into a member's browser.
-        putenv('UPLOAD18_DIRECT_ADMIN_ONLY=false');
+        // No switch puts the site's key into a member's browser: the node mode never carries it.
+        $response = $this->actingAs(User::factory()->create())
+            ->getJson(route('videos.upload18.config'))
+            ->assertOk()
+            ->assertJsonPath('upload_mode', 'node')
+            ->assertJsonMissingPath('apikey');
 
-        try {
-            $response = $this->actingAs(User::factory()->create())
-                ->getJson(route('videos.upload18.config'))
-                ->assertOk()
-                ->assertJsonPath('upload_mode', 'direct')
-                ->assertJsonPath('apikey', 'u18t_member.token');
+        $this->assertStringNotContainsString('server-only-key', $response->getContent());
 
-            $this->assertStringNotContainsString('server-only-key', $response->getContent());
+        // Nor does the one setting that changes a member's config: the admin's server fallback. With it on the member may
+        // also send resumable chunks to this server, but the answer still carries no key.
+        config(['services.upload18.allow_server_fallback' => true]);
+        $response = $this->actingAs(User::factory()->create())
+            ->getJson(route('videos.upload18.config'))
+            ->assertOk()
+            ->assertJsonPath('upload_mode', 'node')
+            ->assertJsonPath('direct_only', false)
+            ->assertJsonPath('server_chunk_url', route('videos.upload18.chunk', [], false))
+            ->assertJsonMissingPath('apikey');
 
-            // Nor does the one setting that changes a member's config: the admin's server fallback.
-            config(['services.upload18.allow_server_fallback' => true]);
-            $response = $this->actingAs(User::factory()->create())
-                ->getJson(route('videos.upload18.config'))
-                ->assertOk()
-                ->assertJsonPath('upload_mode', 'direct')
-                ->assertJsonPath('direct_only', false)
-                ->assertJsonPath('server_chunk_url', route('videos.upload18.chunk', [], false))
-                ->assertJsonPath('apikey', 'u18t_member.token');
-
-            $this->assertStringNotContainsString('server-only-key', $response->getContent());
-        } finally {
-            putenv('UPLOAD18_DIRECT_ADMIN_ONLY');
-        }
+        $this->assertStringNotContainsString('server-only-key', $response->getContent());
     }
 
-    public function test_admin_upload_config_keeps_legacy_direct_flow(): void
+    public function test_admin_upload_config_uses_the_same_node_flow(): void
     {
         config([
             'services.upload18.api_key' => 'server-only-key',
@@ -371,18 +370,18 @@ class BackendContractHardeningTest extends TestCase
         ]);
 
         Http::fake([
-            '*/uploadtoken' => Http::response(['status' => 'success', 'upload_token' => 'u18t_browser.token']),
+            '*/directupload' => Http::response(['status' => 'success', 'data' => ['upload_url' => 'https://node.upload18.test/u?key=signed', 'expires_at' => null]]),
         ]);
 
         $admin = User::factory()->create(['is_admin' => true]);
 
-        // 1.2.3: the browser gets a short-lived upload token, never the server's key.
+        // 1.3.0: an administrator uploads through the same node flow; the browser never gets the server's key.
         $response = $this->actingAs($admin)
             ->getJson(route('videos.upload18.config'))
             ->assertOk()
-            ->assertJsonPath('upload_mode', 'direct')
+            ->assertJsonPath('upload_mode', 'node')
             ->assertJsonPath('direct_only', true)
-            ->assertJsonPath('apikey', 'u18t_browser.token');
+            ->assertJsonMissingPath('apikey');
 
         $this->assertStringNotContainsString('server-only-key', $response->getContent());
     }

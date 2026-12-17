@@ -13,6 +13,6 @@
     @include('users.partials.studio-scripts', ['studioScriptsParts' => []])
 @endpush
 
-{{-- The Upload18 completion poll, the failed notice and the thumbnail capture (moved out verbatim; hands-off, included
-     unchanged). --}}
+{{-- The Upload18 completion poll and failed notice (the server-thumbnail capture was retired in 1.3.0; browser
+     thumbnails only). --}}
 @include('users.videos.partials.create-status-poll')

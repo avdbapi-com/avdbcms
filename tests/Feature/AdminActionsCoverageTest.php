@@ -62,6 +62,8 @@ class AdminActionsCoverageTest extends TestCase
         'admin.settings.maintenance.reveal' => 'shows the secret preview link once the password is typed again',
         'admin.settings.test-email' => 'sends a test email',
         'admin.settings.test-stream' => 'tests a video address',
+        'admin.settings.upload18.check' => 'asks Upload18 what the saved key may do and refreshes the cached answer',
+        'admin.settings.upload18.detect-ip' => "asks ipify.org for this server's public IP",
         'admin.email-test.send' => 'sends a test email',
         'admin.avdb-import.test' => 'tests the provider address and filters',
         'admin.xvid-import.test' => 'tests the provider address and filters',

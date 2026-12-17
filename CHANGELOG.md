@@ -5,6 +5,129 @@ only raises the last number, a release with new features the middle one.
 How to update your site: [UPGRADE.md](UPGRADE.md). Every release with its files:
 https://github.com/avdbapi-com/avdbcms/releases
 
+## 1.3.0 (2026-12-17)
+
+Upload18, the video host that AVDBCMS uploads to and plays from, has moved to a new home, **upload18.to**, with a new and
+safer way of connecting (its API v2.2). This release moves AVDBCMS with it. The one change that needs you: **every site
+now creates its own Upload18 key.** The shared key that came with 1.2.0 to 1.2.3 no longer works anywhere, and this
+update removes it, so uploads stop until you add your own key. In return, uploads now go straight from
+the member's browser to Upload18's storage (faster, and your key never reaches the browser), and videos follow Upload18's
+playback address by themselves, so imported videos that showed no player on 1.2.3 play again. Sites on 1.2.0, 1.2.1,
+1.2.2 or 1.2.3 update with one click in **Tools › Updates**; every other way is in [UPGRADE.md](UPGRADE.md). The update
+makes its database changes for you (**Finish update** on Home when you update by hand): it moves saved Upload18 web
+addresses to upload18.to, removes the shared key that no longer works, and stores video codes in the new short form so
+old and new videos use the current player.
+
+After the update, please do this:
+
+- **Create your own Upload18 key.** Open **Settings › Videos & uploads**, card **Upload18 connection** (under Advanced).
+  Upload18 no longer accepts the shared key that AVDBCMS used to ship, and this update has removed it, so uploads stop
+  until you paste in your own key. On upload18.to, create a **restricted key** with the **Upload** and
+  **Read** permissions, add your server's public IP address to the key's whitelist, and paste the key into the card. The
+  card shows the exact address Upload18 saw your server as, and a **Show this server's public IP** button, so you know
+  which address to whitelist. The steps are in [UPGRADE.md](UPGRADE.md).
+- **If your server also has IPv6:** it may reach Upload18 over its IPv6 address, which is not the address you
+  whitelisted. The card then says Upload18 sees a different address than the one on the whitelist. Add both your IPv4 and
+  IPv6 addresses to the key, or turn on **Connect to Upload18 over IPv4 only** in the same card.
+- **Check that videos play.** The site now follows Upload18's current playback address by itself, so videos keep playing
+  after Upload18 changes it. Imported AVDB videos that showed no player on 1.2.3 (their links used Upload18's new playback
+  address) play again.
+- **Only if you turned on a Content-Security-Policy** (most sites have not): Upload18's player frame redirects to a new
+  per-session playback address each time, so allow those addresses in `frame-src` (the simplest is `https:`).
+  [UPGRADE.md](UPGRADE.md) explains it.
+
+### Uploads: your own Upload18 key
+
+- Upload18 moved to **upload18.to** and now connects through its API v2.2. The old Upload18 addresses are gone from
+  AVDBCMS; a web address your site saved before 1.3.0 is still recognised, so it can be rewritten and played. The update
+  changes your saved Upload18 web address to upload18.to by itself; a custom address of your own (a proxy, say) is kept.
+- **The shared key is gone.** Upload18 no longer accepts the key that AVDBCMS shipped with 1.2.x ("AVDBCMS public
+  download"), so every site that still had it cannot upload until it has its own. The update clears that shared key and
+  raises a notice under **Needs you** on **Home**; new installs start with no Upload18 key, and you add your own. A key
+  you entered yourself is never changed, and an empty field stays empty. AVDB and XVIDAPI imports do not use an Upload18
+  key and keep working without one — only member uploads need it.
+- **A key now needs a whitelist.** Upload18's restricted keys work only from the public IP addresses you list on the key
+  (one to five of them). The card **Upload18 connection** shows the address Upload18 saw your server as, so you can add
+  exactly the right one.
+- **Clearer key messages.** When the key is missing, wrong, a master key (Upload18 blocks those for connections), or your
+  server's address is not on the whitelist, the card and the message a member sees say what is wrong and what to do —
+  including the address to whitelist. A **Show this server's public IP** button and a
+  **Connect to Upload18 over IPv4 only** switch help a server that reaches Upload18 over IPv6.
+
+### Uploads go straight to Upload18
+
+- Members upload as before: the upload panel and its steps are the same. What changed is underneath — each upload now
+  goes straight from the member's browser to Upload18's storage, not through your server first. It is faster, uses less
+  of your server, and your Upload18 key never reaches the browser.
+- "Never lose a video" from 1.2.3 still holds: if the member closes the page while Upload18 is still processing, the site
+  finishes the video by itself (through the cron job, for up to a day), and **Studio › My videos** shows the draft as
+  **Processing on Upload18** until then.
+- Server-side uploads (the fallback for a browser that cannot reach Upload18) use the same new path from your server.
+  The AVDB and XVIDAPI importers are not uploads: they only save each video's Upload18 player code from their feed, so
+  they never use the Upload18 key or the upload path.
+
+### Playback follows Upload18's address
+
+- Upload18 now plays each video on an address that changes from time to time. AVDBCMS follows it by itself: it reads the
+  current address from Upload18's answers and from Upload18's public list of videos, and it rewrites an old saved address
+  to the current one when it shows a video. So videos keep playing after Upload18 moves them, with nothing for you to do.
+- Imported **AVDB** videos whose links used Upload18's new playback address showed no player on 1.2.3; they play again on
+  1.3.0.
+- **Upload18 player domain** (card **Upload18 connection**): you can set the playback address by hand if you ever need
+  to; left empty, the site finds it by itself.
+- Durations of imported videos now come from the import feed.
+
+### Retired: server-side video streaming for Upload18
+
+- Upload18's new host protects its video streams and ties them to the viewer, so three things that read the stream on
+  your server can no longer work and are gone: the **server-side HLS stream proxy** for Upload18 videos, **server
+  thumbnails made from the stream**, and **reading a video's length from the remote page**. Their buttons no longer
+  appear, their background jobs skip, and the site makes no dead calls. A clear message explains it where one of these
+  used to run.
+- Members' own thumbnails, captured in the browser during upload, are unchanged (Upload18 gives no thumbnail of its own,
+  as before).
+
+### Fixes
+
+- **The scheduler no longer runs during an update.** While an update swaps your files, the cron tick is skipped, so a
+  scheduled task cannot start half-way through an update and meet a mix of old and new files. It runs again as soon as
+  the update is done.
+- **Finishing an upload is fast again.** To finish an upload, the site now asks Upload18 about that one video by its
+  code, instead of looking through your whole Upload18 account, so the last step of an upload no longer slows down on an
+  account with many videos.
+- **Takedowns stay down.** A video you delete from the site is no longer brought back by the next AVDB or XVIDAPI import:
+  the site remembers it was removed. "Clean All" on the import page, or the `imports:tombstones` command, forgets it
+  if you do want to import it again.
+- **Imported videos show in your own language.** A ready-made AVDB import schedule no longer locks the feed to Japanese,
+  so visitors on your site's language see the videos it imports.
+- **A server-side upload no longer loses the only copy.** The fallback that uploads through your server (for a browser
+  that cannot reach Upload18) keeps the merged file and tries again, for up to about six hours and carrying on where it
+  stopped, instead of deleting the member's video on the first error or giving up on a long transcode. "Cancel upload"
+  now really cancels, and starting a new upload after Cancel no longer brings the cancelled one back.
+- **A browser upload survives a hiccup.** One failed piece (a dropped connection, a busy answer) is retried after a short
+  wait instead of failing the whole upload.
+- **Safer poster downloads.** The importers fetch posters and thumbnails only from a public internet address, with the
+  connection pinned to the address that was checked, so a feed can never point your server at a private one.
+- **Smaller fixes:** the watch page no longer errors for a video with no player code and no local file; **Stop** and
+  **Clean All** on the import pages stop a running import and work past 65,535 videos; XVID thumbnails are saved; the
+  duration sync settles instead of retrying for ever; the installer writes its PHP settings file under the AVDBCMS name;
+  and the install docs point to the 1.3.0 package.
+
+### Not changed
+
+- The video player, the embed code on the page, the ads, the layouts and the themes are the same. Only the Upload18
+  connection changed.
+- Your site still sends its Upload18 key only in a request header, never in a web address. An upload belongs to the
+  member who uploaded it, for good, and the site tells its Upload18 video code only to that member, as before.
+- Upload18 keeps its own public list of the videos in your Upload18 account: a feed on upload18.to that anyone can search
+  by name, with no key. This is Upload18's own behaviour, and 1.3.0 does not change it. Making a video private on your
+  site, or deleting or banning it (including after a takedown request), does not hide, remove or disable its copy on
+  Upload18: the copy stays listed there, and anyone who has its Upload18 playback link can still play it, until you
+  remove it on Upload18 itself. AVDBCMS does not delete the Upload18 copy for you, so a takedown must also be done on
+  upload18.to.
+- Imported videos keep their poster on Upload18's image host. An imported video's "Remote" poster stays on Upload18's
+  image address (upload18.cc); the AVDB import's **Download** poster option copies it to your own server if you prefer.
+
 ## 1.2.3 (2026-11-02)
 
 The final release of the 1.2 series, and a big one: new member pages, uploads that are no longer lost when the page is

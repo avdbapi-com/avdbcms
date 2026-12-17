@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Video;
 use App\Support\MediaBinary;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Storage;
 use Symfony\Component\Process\Process;
 
 class RepackageVideoHls extends Command
@@ -26,23 +27,43 @@ class RepackageVideoHls extends Command
         $this->info("=== AVDBCMS Lossless HLS Repackaging Engine ===");
         $this->info("Target fragment duration: {$segmentTime}s (lossless stream copy, preserving original quality)");
 
-        // 1. Resolve media path
+        // 1. Resolve media path. The target is a video's public identifier (a 36-character UUID for imports, a 10-digit
+        //    number for studio uploads: Video::UUID_PATTERN), its numeric id, or the path of a local media file. A video's
+        //    file is found through the "local" disk, whose root is storage/app/private: storage_path('app/videos/...')
+        //    pointed next to it, so a stored video was never found (MEDIA-18). A 10-digit number is tried as a public
+        //    identifier first, then as an id.
         $mediaPath = null;
-        if (is_numeric($target)) {
-            $video = Video::find((int) $target);
-            if ($video && $video->file) {
-                $mediaPath = storage_path('app/' . Video::VIDEO_FOLDER . '/' . $video->file);
-            }
-        } elseif (preg_match('/^[a-f0-9-]{36}$/i', $target)) {
-            $video = Video::where('uuid', $target)->first();
-            if ($video && $video->file) {
-                $mediaPath = storage_path('app/' . Video::VIDEO_FOLDER . '/' . $video->file);
-            }
-        } elseif (file_exists($target)) {
-            $mediaPath = realpath($target);
+        $video = null;
+
+        if (preg_match('/^'.Video::UUID_PATTERN.'$/', $target) === 1) {
+            $video = Video::query()->where('uuid', $target)->first();
         }
 
-        if (!$mediaPath || !file_exists($mediaPath)) {
+        if ($video === null && preg_match('/^\d{1,20}$/', $target) === 1) {
+            $video = Video::query()->find((int) $target);
+        }
+
+        if ($video !== null) {
+            $file = (string) $video->file;
+
+            if ($file !== '' && basename($file) === $file) {
+                $mediaPath = Storage::disk('local')->path(Video::VIDEO_FOLDER.'/'.$file);
+
+                if (! is_file($mediaPath)) {
+                    $this->error("The local file of video #{$video->id} is missing: {$mediaPath}");
+
+                    return self::FAILURE;
+                }
+            }
+        } elseif (is_file($target)) {
+            $mediaPath = realpath($target) ?: $target;
+        } else {
+            $this->error("No video has the id or identifier '{$target}', and no file exists at that path.");
+
+            return self::FAILURE;
+        }
+
+        if (! $mediaPath || ! is_file($mediaPath)) {
             $this->warn("Note: Target '{$target}' is an external or remote stream (such as Upload18 / Helvid CDN).");
             $this->line("When videos are hosted on external CDNs, segment durations (e.g. 10.01s) are controlled by the remote encoding CDN.");
             $this->line("For locally stored / ingested videos, this tool losslessly slices MP4/TS into {$segmentTime}s fragments at keyframe boundaries.");

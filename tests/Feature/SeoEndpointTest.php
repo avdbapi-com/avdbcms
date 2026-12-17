@@ -4,11 +4,22 @@ namespace Tests\Feature;
 
 use App\Enums\VideoStatus;
 use App\Models\Video;
+use App\Services\SeoService;
 use App\Support\SeoSitemapCache;
+use App\Support\Upload18\Upload18Playback;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
+/**
+ * The public SEO endpoints: robots.txt, the sitemap index, the pages and video sitemaps and their stylesheet.
+ *
+ * AVDBCMS 1.3.0 (ADDENDUM A10, IMPORTERS-10): the player address the video sitemap (video:player_loc) and the watch page's
+ * VideoObject (embedUrl) advertise is the site's own embed page, route('video.embed'): a stable address. Upload18's
+ * playback address rotates between anonymous domains, so an advertised playback URL goes stale, and an imported video on
+ * a domain the site has not learned yet has none at all; the embed page makes the current player when it is opened.
+ */
 class SeoEndpointTest extends TestCase
 {
     use RefreshDatabase;
@@ -245,6 +256,60 @@ class SeoEndpointTest extends TestCase
         $this->assertXml($response->getContent());
     }
 
+    public function test_the_video_sitemap_names_the_sites_own_embed_page_as_every_videos_player(): void
+    {
+        $videos = [
+            'member upload' => $this->publicVideo(['embed_code' => null, 'file' => 'member-upload.mp4']),
+            'Upload18 id' => $this->publicVideo(['embed_code' => 'u18-vid-1', 'file' => null]),
+            'address on an old domain' => $this->publicVideo(['embed_code' => 'https://upload18.org/play/index/legacy-1', 'file' => null, 'avdb_id' => 71001]),
+            'address on the playback domain' => $this->publicVideo(['embed_code' => 'https://playrandom.click/play/index/known-1', 'file' => null, 'avdb_id' => 71002]),
+            'domain not learned yet' => $this->publicVideo(['embed_code' => 'https://newplay.example/play/index/new-1', 'file' => null, 'avdb_id' => 71003]),
+        ];
+        SeoSitemapCache::clear();
+
+        $xml = (string) $this->get(route('seo.sitemap.videos.locale.page', ['locale' => 'en', 'page' => 1]))->assertOk()->getContent();
+        $this->assertXml($xml);
+
+        preg_match_all('#<video:player_loc allow_embed="yes">([^<]+)</video:player_loc>#', $xml, $players);
+        $this->assertCount(count($videos), $players[1], 'one player address per listed video');
+
+        foreach ($videos as $case => $video) {
+            $this->assertContains(route('video.embed', $video), array_map('html_entity_decode', $players[1]), $case);
+        }
+
+        // never a playback address (it rotates) and never an old domain
+        $this->assertStringNotContainsString('/play/index/', $xml);
+        $this->assertStringNotContainsString('upload18.org', $xml);
+        $this->assertStringNotContainsString('playrandom.click', $xml);
+
+        // when Upload18 moves its playback domain, the sitemap says the same
+        Upload18Playback::remember('https://nextplay.example/play/index/from-upload18');
+        SeoSitemapCache::clear();
+        $after = (string) $this->get(route('seo.sitemap.videos.locale.page', ['locale' => 'en', 'page' => 1]))->assertOk()->getContent();
+        preg_match_all('#<video:player_loc allow_embed="yes">([^<]+)</video:player_loc>#', $after, $stillPlayers);
+        $this->assertSame($players[1], $stillPlayers[1]);
+    }
+
+    public function test_the_watch_pages_video_object_names_the_sites_own_embed_page(): void
+    {
+        $video = $this->publicVideo(['embed_code' => 'u18-json-ld', 'file' => null]);
+
+        $html = (string) $this->get(app(SeoService::class)->videoPath($video))->assertOk()->getContent();
+        $schema = $this->videoObject($html);
+
+        $this->assertSame(route('video.embed', $video), $schema['embedUrl'] ?? null);
+        $this->assertStringNotContainsString('/play/index/', (string) json_encode($schema, JSON_UNESCAPED_SLASHES));
+        // the page connects early to the host that plays it: Upload18's current playback domain, never an old one
+        $this->assertStringContainsString('<link rel="preconnect" href="https://playrandom.click">', $html);
+        $this->assertStringNotContainsString('<link rel="preconnect" href="https://upload18.org">', $html);
+
+        // the same for a video on a domain the site has not learned yet (it has no player address at all)
+        $unknown = $this->publicVideo(['embed_code' => 'https://newplay.example/play/index/new-2', 'file' => null, 'avdb_id' => 71004]);
+        $this->assertNull($unknown->embed_url);
+        $this->assertSame(route('video.embed', $unknown), app(SeoService::class)->videoSchema($unknown)['embedUrl']);
+        $this->assertSame(route('video.embed', $unknown), app(SeoService::class)->videoPlayerUrl($unknown));
+    }
+
     public static function publicSeoEndpoints(): array
     {
         return [
@@ -254,6 +319,38 @@ class SeoEndpointTest extends TestCase
             'pages sitemap' => ['seo.sitemap.pages'],
             'video sitemap' => ['seo.sitemap.videos'],
         ];
+    }
+
+    /** A public video of a new channel that the watch page can open (its address takes a real UUID). */
+    private function publicVideo(array $attributes): Video
+    {
+        return Video::factory()
+            ->forUser()
+            ->withStatus(VideoStatus::PUBLIC)
+            ->create(array_merge([
+                'uuid' => (string) Str::uuid(),
+                'title' => 'Player address video '.Str::random(6),
+                'published_at' => now()->subDay(),
+                'language' => null,
+            ], $attributes));
+    }
+
+    /** @return array<string, mixed> the VideoObject of the page's JSON-LD */
+    private function videoObject(string $html): array
+    {
+        preg_match_all('#<script type="application/ld\+json">(.*?)</script>#s', $html, $scripts);
+
+        foreach ($scripts[1] as $json) {
+            $data = json_decode($json, true);
+
+            foreach (is_array($data) ? [$data, ...($data['@graph'] ?? [])] : [] as $node) {
+                if (is_array($node) && ($node['@type'] ?? null) === 'VideoObject') {
+                    return $node;
+                }
+            }
+        }
+
+        $this->fail('the watch page has no VideoObject');
     }
 
     private function assertXml(string $content): void

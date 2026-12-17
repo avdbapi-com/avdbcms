@@ -65,7 +65,12 @@ class DeleteExpiredChunks extends Command
                 ? Carbon::createFromTimestampMs($name)
                 : Carbon::createFromTimestamp((int) (filemtime($realFolder) ?: 0));
 
-            if ($date->addHours(1)->lt($now)) {
+            // A folder with a merge cursor (app/Jobs/UploadToUpload18.php writes "merge.json") holds an upload the
+            // finisher may still resume for up to ~6 h; keep it 24 h so the nightly tidy-up never deletes a merge in
+            // progress, yet a truly abandoned one is still cleaned.
+            $maxAgeHours = is_file($realFolder.DIRECTORY_SEPARATOR.'merge.json') ? 24 : 1;
+
+            if ($date->addHours($maxAgeHours)->lt($now)) {
                 $this->deleteDirectory($realFolder);
                 $count++;
             }

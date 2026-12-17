@@ -90,12 +90,16 @@
 
 @push('seo-head')
     @if($video->is_upload18 && $video->embed_url)
-        <link rel="preconnect" href="https://upload18.org">
-        <link rel="dns-prefetch" href="https://upload18.org">
-        <link rel="preconnect" href="https://helvid.com" crossorigin>
-        <link rel="dns-prefetch" href="https://helvid.com">
-        <link rel="preconnect" href="https://upload18.cc" crossorigin>
-        <link rel="dns-prefetch" href="https://upload18.cc">
+        @php
+            $playerHost = parse_url((string) $video->embed_url, PHP_URL_HOST);
+        @endphp
+        @if(is_string($playerHost) && $playerHost !== '')
+            {{-- Preconnect the host that actually serves this player: Upload18's current playback domain, or a
+                 passthrough provider (helvid.com, 321watch.workers.dev). Upload18 rotates its playback domain, so
+                 this follows whatever Video::embed_url resolved to rather than a fixed, now-dropped host. --}}
+            <link rel="preconnect" href="https://{{ $playerHost }}">
+            <link rel="dns-prefetch" href="https://{{ $playerHost }}">
+        @endif
     @endif
 @endpush
 

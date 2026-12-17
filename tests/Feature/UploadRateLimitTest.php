@@ -69,23 +69,41 @@ class UploadRateLimitTest extends TestCase
         config(['services.upload18.allow_server_fallback' => true]);
         Storage::fake('local');
 
-        for ($i = 1; $i <= 10; $i++) {
-            $this->assertNotLimited($this->postJson(route('videos.upload18.chunk'), ['resumableIdentifier' => 'file-one', 'resumableChunkNumber' => $i]));
+        // A file's pieces now have their own allowance (600 a minute per file, 1,200 per member, MEDIA-8) and no longer
+        // spend the member's 10 upload actions a minute: piece 11 is no longer limited (the old keying is gone, S28).
+        for ($i = 1; $i <= 15; $i++) {
+            $this->assertNotLimited(
+                $this->postJson(route('videos.upload18.chunk'), ['resumableIdentifier' => 'file-one', 'resumableChunkNumber' => $i]),
+                'piece '.$i.' of a file'
+            );
         }
 
-        $this->postJson(route('videos.upload18.chunk'), ['resumableIdentifier' => 'file-one', 'resumableChunkNumber' => 11])->assertStatus(429);
-        $this->assertNotLimited($this->postJson(route('videos.upload18.chunk'), ['resumableIdentifier' => 'file-two', 'resumableChunkNumber' => 1]), 'another file has its own bucket');
-        $this->getJson(route('videos.create-status', ['video' => $this->video->id]))->assertOk();
+        // Another file has its own bucket too.
+        $this->assertNotLimited(
+            $this->postJson(route('videos.upload18.chunk'), ['resumableIdentifier' => 'file-two', 'resumableChunkNumber' => 1]),
+            'another file has its own bucket'
+        );
+
+        // None of those pieces touched the member's upload-action bucket: all 10 actions a minute are still there, and
+        // the 11th is limited as usual (so the pieces truly never consumed it).
+        for ($i = 1; $i <= 10; $i++) {
+            $this->getJson(route('videos.create-status', ['video' => $this->video->id, 'resumableIdentifier' => 'action-'.$i]))->assertOk();
+        }
+        $this->getJson(route('videos.create-status', ['video' => $this->video->id]))->assertStatus(429);
     }
 
     public function test_the_upload_page_and_the_create_page_never_reach_the_limit(): void
     {
         config(['services.upload18.api_key' => 'test-key-not-real']);
-        // 1.2.3: the status check looks the did up in the account's video list (findVideoByDid) and reads its
-        // state with the static Upload18Service::statusFromVideo(); statusForDid stays for older callers.
+        // 1.3.0: the status check looks the did up directly with GET /uploadstatus?did= (Upload18Service::uploadStatus),
+        // which answers the flat status object; the did here is nobody's, so Upload18 says it does not have it.
         $this->mock(Upload18Service::class, function ($mock): void {
-            $mock->shouldReceive('findVideoByDid')->andReturn(null);
-            $mock->shouldReceive('statusForDid')->andReturn(['found' => false, 'ready' => false, 'vid' => '']);
+            $mock->shouldReceive('hasKey')->andReturn(true);
+            $mock->shouldReceive('uploadStatus')->andReturn([
+                'found' => false, 'ready' => false, 'failed' => false, 'did' => 'd1', 'vid' => '',
+                'play_url' => null, 'state' => 'unknown', 'pct' => null, 'eta_s' => null, 'zt' => '0',
+                'duration_seconds' => null, 'message' => null,
+            ]);
         });
         $start = Carbon::parse('2026-10-25 12:00:00');
 

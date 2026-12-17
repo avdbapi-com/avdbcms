@@ -114,6 +114,7 @@ class VideoSitemapContentSafetyTest extends TestCase
         preg_match_all('#<loc>([^<]*sitemap-videos-[a-z]{2}-\d+\.xml)</loc>#', $index, $sitemaps);
         $this->assertNotEmpty($sitemaps[1]);
         $checked = 0;
+        $players = [];
 
         foreach ($sitemaps[1] as $sitemap) {
             $xml = (string) $this->get($sitemap)->assertOk()->getContent();
@@ -127,12 +128,31 @@ class VideoSitemapContentSafetyTest extends TestCase
                 $this->assertStringNotContainsString('<meta name="robots" content="noindex', (string) $page->getContent(), $address);
                 $checked++;
             }
+
+            preg_match_all('#<video:player_loc allow_embed="yes">([^<]+)</video:player_loc>#', $xml, $listed);
+            foreach ($listed[1] as $player) {
+                $players[] = html_entity_decode($player);
+            }
         }
 
         // every listed address and alternate answered 200 without noindex: the member's one page in the English sitemap (1),
         // the French-only import's two pages in the English and the French sitemaps (2 + 2), the two-language import's
         // three pages in the English, French and Vietnamese ones (3 + 3 + 3)
         $this->assertSame(14, $checked);
+
+        // 1.3.0 (ADDENDUM A10): the player address of each entry is the video's own embed page on this site, one per entry
+        // (the member's in English; the French-only import's in English and French; the two-language import's in three)
+        $this->assertCount(6, $players);
+        $this->assertEqualsCanonicalizing(
+            [route('video.embed', $member), route('video.embed', $frenchOnly), route('video.embed', $twoLanguages)],
+            array_values(array_unique($players))
+        );
+
+        foreach (array_unique($players) as $player) {
+            $embed = $this->visit($player);
+            $this->assertSame(200, $embed->getStatusCode(), $player.' (a player address) answers');
+            $this->assertStringContainsString('avd-embed-shell', (string) $embed->getContent(), $player.' is the embed page');
+        }
 
         // the French-only import: in English and French only, and its alternates are exactly those two pages
         foreach (['de', 'ar', 'vi'] as $locale) {

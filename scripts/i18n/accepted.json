@@ -75,7 +75,8 @@
             "Video preview in the creator studio",
             "Video sitemap",
             "Videos per page",
-            "View records to keep"
+            "View records to keep",
+            "{percent}%"
         ],
         "de": [
             "\"Categories\" column",
@@ -230,7 +231,9 @@
             "Volt",
             "Warm",
             "Winter",
-            "X-Content-Type-Options: nosniff"
+            "X-Content-Type-Options: nosniff",
+            "{percent}%",
+            "{seconds}s"
         ],
         "es": [
             "AVDBCMS Coral",
@@ -333,7 +336,9 @@
             "Welcome sentence",
             "Zoom",
             "bytes",
-            "total"
+            "total",
+            "{percent}%",
+            "{seconds}s"
         ],
         "fil": [
             "ACTIVE",
@@ -702,7 +707,9 @@
             "Visible",
             "Volt",
             "interactions",
-            "minutes"
+            "minutes",
+            "{percent}%",
+            "{seconds}s"
         ],
         "hi": [
             "Alerts look at the last",
@@ -770,7 +777,9 @@
             "Video sitemap",
             "Videos per page",
             "View records to keep",
-            "Views counted per minute"
+            "Views counted per minute",
+            "{percent}%",
+            "{seconds}s"
         ],
         "id": [
             "Admin",
@@ -860,7 +869,9 @@
             "Verdigris",
             "Video",
             "View records to keep",
-            "Volt"
+            "Volt",
+            "{percent}%",
+            "{seconds}s"
         ],
         "ja": [
             "Alerts look at the last",
@@ -933,7 +944,9 @@
             "Videos per row on phones",
             "View records to keep",
             "Views counted per minute",
-            "X-Content-Type-Options: nosniff"
+            "X-Content-Type-Options: nosniff",
+            "{percent}%",
+            "{seconds}s"
         ],
         "ko": [
             "Alerts look at the last",
@@ -1006,7 +1019,9 @@
             "Videos per page",
             "Videos per row in the main list",
             "Videos per row on phones",
-            "View records to keep"
+            "View records to keep",
+            "{percent}%",
+            "{seconds}s"
         ],
         "ms": [
             "Admin",
@@ -1129,7 +1144,9 @@
             "Violet",
             "Volt",
             "X-Content-Type-Options: nosniff",
-            "X-Frame-Options: SAMEORIGIN"
+            "X-Frame-Options: SAMEORIGIN",
+            "{percent}%",
+            "{seconds}s"
         ],
         "pt": [
             "Alerts look at the last",
@@ -1234,7 +1251,9 @@
             "Zoom",
             "bytes",
             "layout",
-            "total"
+            "total",
+            "{percent}%",
+            "{seconds}s"
         ],
         "ru": [
             "Also change layouts",
@@ -1306,7 +1325,8 @@
             "View records to keep",
             "Welcome sentence",
             "Welcome title",
-            "X-Content-Type-Options: nosniff"
+            "X-Content-Type-Options: nosniff",
+            "{percent}%"
         ],
         "th": [
             "Alerts look at the last",
@@ -1374,7 +1394,8 @@
             "Videos per page",
             "View records to keep",
             "Welcome title",
-            "X-Content-Type-Options: nosniff"
+            "X-Content-Type-Options: nosniff",
+            "{percent}%"
         ],
         "tl": [
             "ACTIVE",
@@ -1604,7 +1625,9 @@
             "background",
             "carousel",
             "layout",
-            "slide"
+            "slide",
+            "{percent}%",
+            "{seconds}s"
         ],
         "tr": [
             "Alerts look at the last",
@@ -1663,7 +1686,8 @@
             "Upload button text",
             "Video preview in the creator studio",
             "View records to keep",
-            "Volt"
+            "Volt",
+            "{seconds}s"
         ],
         "vi": [
             "Also change layouts",
@@ -1692,7 +1716,9 @@
             "Support email",
             "Theater mode button",
             "Time zone",
-            "Video"
+            "Video",
+            "{percent}%",
+            "{seconds}s"
         ],
         "zh": [
             "Alerts look at the last",
@@ -1771,7 +1797,9 @@
             "Use my side menu links",
             "Video sitemap",
             "Videos per page",
-            "View records to keep"
+            "View records to keep",
+            "{percent}%",
+            "{seconds}s"
         ]
     }
 }

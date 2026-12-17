@@ -43,6 +43,7 @@ use App\Support\NavigationSettings;
 use App\Support\PremiumPageSettings;
 use App\Support\RobotsTxt;
 use App\Support\RuntimeEnv;
+use App\Support\Upload18\Upload18Hosts;
 use Illuminate\Contracts\View\View;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Http\JsonResponse;
@@ -317,6 +318,10 @@ class SettingsController
 
         $this->flushSettingsCaches();
 
+        if ($group === 'uploads') {
+            $this->forgetUpload18Probe();
+        }
+
         // The site's robots.txt says the robots settings (round 4, R3M-02): written when this save changed one of them; one
         // that cannot be written leaves a warning.
         $warnings = $group === 'seo' && RobotsTxt::changes($storedBefore, $written) ? $this->writeRobotsTxt() : [];
@@ -434,6 +439,10 @@ class SettingsController
         });
 
         $this->flushSettingsCaches();
+
+        if (isset($writes['uploads'])) {
+            $this->forgetUpload18Probe();
+        }
 
         // Tools > Logs > Admin actions (R2A-020): which settings changed, never a value (passwords and keys neither).
         $changedKeys = [];
@@ -752,6 +761,25 @@ class SettingsController
             return filter_var($value, FILTER_VALIDATE_BOOLEAN) ? '1' : '0';
         }
 
+        // Upload18 on upload18.to (1.3.0): one source of truth for its addresses is App\Support\Upload18\Upload18Hosts.
+        if ($group === 'uploads') {
+            if ($key === 'upload18_api_url') {
+                // Empty or an Upload18 domain (old or new) -> https://upload18.to/api; an owner's own proxy URL is kept.
+                return Upload18Hosts::normalizeApiUrl($value);
+            }
+
+            if ($key === 'upload18_play_host_override') {
+                // The bare player domain the owner typed (an address, "host/path" or the host), or empty = follow Upload18.
+                return Upload18Hosts::cleanPlayHost($value) ?? '';
+            }
+
+            if ($key === 'upload18_folder_id') {
+                $value = trim((string) $value);
+
+                return $value !== '' && ctype_digit($value) ? (string) (int) $value : '0';
+            }
+        }
+
         if ($group === 'seo' && $key === 'video_url_prefix') {
             $value = trim((string) $value, '/');
             $value = preg_replace('/[^A-Za-z0-9\-\/]/', '', $value) ?: 'video';
@@ -781,6 +809,36 @@ class SettingsController
             Setting::clearCache();
             AdminCache::bumpVersion();
         } catch (\Throwable $e) {}
+    }
+
+    /**
+     * Upload18 (1.3.0): after a save of the uploads group, the status probe's answer about the Upload18 key (Home's
+     * "Needs you", kept five minutes) is asked again with what was just saved. Upload18DiagnosticsController keys its own
+     * answer by the key, the Upload18 address and "Connect to Upload18 over IPv4 only", so the settings card already
+     * checks a changed one at once; without this, Home kept saying "Upload18 sees this server as ..." after the owner
+     * turned on IPv4 only.
+     */
+    private function forgetUpload18Probe(): void
+    {
+        try {
+            StatusProbeController::forget('upload18');
+        } catch (\Throwable) {
+            // The probe asks again on its own schedule (five minutes).
+        }
+    }
+
+    /**
+     * The largest upload piece the settings accept, in MB (1.3.0, ADDENDUM A8): Upload18 takes pieces of at most
+     * 50 000 000 bytes (Upload18Service::NODE_CHUNK; the site counts 1 000 000 bytes a MB), whatever larger size
+     * App\Data\UploadSettings still allows. The group save, the settings pages (their "max") and the old settings page
+     * read it, so an owner can no longer save 51 to 200 MB that the upload then silently cuts to 50.
+     */
+    public static function upload18ChunkSizeMaxMb(): int
+    {
+        return max(
+            UploadSettings::MIN_CHUNK_SIZE_MB,
+            min(UploadSettings::MAX_CHUNK_SIZE_MB, intdiv(\App\Services\Upload18Service::NODE_CHUNK, 1_000_000))
+        );
     }
 
     /**
@@ -1246,12 +1304,35 @@ class SettingsController
                 'thumbnail_width' => ['rules' => $intRange(160, 3840)],
                 'thumbnail_height' => ['rules' => $intRange(90, 2160)],
                 'upload18_api_key' => ['rules' => ['nullable', 'string', 'max:255']],
-                'upload18_api_url' => ['rules' => ['required', 'url', 'max:255']],
+                // 1.3.0: empty or an Upload18 domain (old or new) becomes https://upload18.to/api on save
+                // (Upload18Hosts::normalizeApiUrl, in normalizeSettingValue); an owner's own proxy URL is kept.
+                'upload18_api_url' => ['rules' => ['nullable', 'url', 'max:255']],
                 'upload18_default_cid' => ['rules' => $intRange(0, 999999)],
                 'upload18_default_fid' => ['rules' => $intRange(0, 999999)],
                 'upload18_default_mycid' => ['rules' => $intRange(0, 999999)],
-                'upload18_chunk_size_mb' => ['rules' => $intRange(UploadSettings::MIN_CHUNK_SIZE_MB, UploadSettings::MAX_CHUNK_SIZE_MB)],
+                // 1.3.0 (ADDENDUM A8): at most 50 MB, the largest piece Upload18 accepts (upload18ChunkSizeMaxMb()).
+                'upload18_chunk_size_mb' => ['rules' => $intRange(UploadSettings::MIN_CHUNK_SIZE_MB, self::upload18ChunkSizeMaxMb())],
                 'upload18_thumbnail_count' => ['rules' => $intRange(UploadSettings::MIN_THUMBNAIL_COUNT, UploadSettings::MAX_THUMBNAIL_COUNT)],
+                // 1.3.0 Upload18 on upload18.to. New settings; written only when a request sends them, so fleet scripts
+                // that save the uploads group without them never turn them off or clear them. The old settings page
+                // shows them and sends what it shows (a hidden "0" before its IPv4 checkbox, so unticking saves '0').
+                // upload18_force_ipv4: reach Upload18 over IPv4 only (when the server has IPv6 but only its IPv4 is
+                // whitelisted). upload18_play_host_override: the owner's chosen player domain (empty = follow Upload18;
+                // Upload18Hosts::cleanPlayHost validates and reduces it to a bare host in normalizeSettingValue).
+                // upload18_folder_id: the Upload18 folder for new uploads (0 = none).
+                'upload18_force_ipv4' => ['rules' => $bool, 'type' => 'bool', 'only_when_sent' => true],
+                'upload18_play_host_override' => ['rules' => ['sometimes', 'nullable', 'string', 'max:255', static function (string $attribute, mixed $value, \Closure $fail): void {
+                    if (is_string($value) && trim($value) !== '' && \App\Support\Upload18\Upload18Hosts::cleanPlayHost($value) === null) {
+                        $fail(__('Enter a valid player domain such as playrandom.click, or leave it empty to follow Upload18 automatically.'));
+                    }
+                }], 'only_when_sent' => true],
+                'upload18_folder_id' => ['rules' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:999999'], 'only_when_sent' => true],
+                // Auto-managed Upload18 state (App\Support\Upload18\Upload18Playback and the upload flow write these, never
+                // the admin form): the current playback domain, the playback domains seen (JSON list) and the last
+                // storage-node host for the CSP. Listed so they are known settings (schema coverage), never sent by a save.
+                'upload18_play_host' => ['rules' => ['sometimes', 'nullable', 'string', 'max:255'], 'only_when_sent' => true],
+                'upload18_play_hosts_seen' => ['rules' => ['sometimes', 'nullable', 'string', 'max:2000'], 'only_when_sent' => true],
+                'upload18_node_host' => ['rules' => ['sometimes', 'nullable', 'string', 'max:255'], 'only_when_sent' => true],
                 'max_thumbnail_size' => ['rules' => $intRange(UploadSettings::MIN_MAX_THUMBNAIL_SIZE_KB, UploadSettings::MAX_MAX_THUMBNAIL_SIZE_KB)],
                 // 1.2.3: Content > Import > Blocked words (App\Support\ContentSafety), one word or phrase per line; empty
                 // = no words of the owner's (the fixed list still applies). Written only when a request sends it.

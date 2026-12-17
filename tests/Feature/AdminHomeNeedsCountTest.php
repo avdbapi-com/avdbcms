@@ -35,8 +35,10 @@ class AdminHomeNeedsCountTest extends TestCase
         $this->assertStringContainsString('<span data-ad-defer="home-needs-count" data-ad-defer-probes="'.$panel[1].'">', $html);
 
         // Every check answered (one of them with a warning): the copy of the page the script fetches says the same
-        // number in the header and on the panel's badge, and nothing waits any more.
-        foreach (['schedule', 'disk', 'health', 'storage', 'provider'] as $probe) {
+        // number in the header and on the panel's badge, and nothing waits any more. AVDBCMS 1.3.0 added the 'upload18'
+        // probe (asked whenever the site takes uploads) and made 'provider' conditional on scheduled imports, of which
+        // this test has none; so the checks the Home page waits for here are schedule, disk, health, storage, upload18.
+        foreach (['schedule', 'disk', 'health', 'storage', 'upload18'] as $probe) {
             Cache::put('admin.status.'.$probe.'.en', [
                 'probe' => $probe,
                 'status' => $probe === 'disk' ? 'warn' : 'ok',

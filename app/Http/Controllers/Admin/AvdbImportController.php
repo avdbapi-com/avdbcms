@@ -16,6 +16,7 @@ use App\Support\AdminPreferences;
 use App\Support\AvdbDurationBackfill;
 use App\Support\AvdbStarterViews;
 use App\Support\Environment;
+use App\Support\ImportTombstones;
 use App\Support\LaravelSchedulerCron;
 use App\Support\PhpBinary;
 use App\Support\RuntimeEnv;
@@ -40,6 +41,9 @@ class AvdbImportController
     private const ACTIVE_RUN_STATUSES = ['queued', 'starting', 'running'];
 
     private const STALE_ACTIVE_RUN_MINUTES = 30;
+
+    /** Delete in id batches this size so a huge imported-video set never overflows the DB's bound-parameter limit. */
+    private const DELETE_ID_CHUNK = 5000;
 
     private const LOCAL_STATS_CACHE_SECONDS = 120;
 
@@ -287,7 +291,10 @@ class AvdbImportController
                     'start_page' => 1,
                     'pagesize' => 50,
                     'delay' => 0,
-                    'language_mode' => 'auto',
+                    // IMPORTERS-3: 'global' (language-neutral), like the manual form's default, not 'auto'. 'auto' maps
+                    // the country to a language (default 'ja'), which hid every hourly-imported video from the site's
+                    // default-locale visitors on home, search, categories, channels and counts.
+                    'language_mode' => 'global',
                     'language' => 'null',
                     'thumbnail_mode' => 'remote',
                     'api_base_url' => config('site.avdb_api_base_url', self::DEFAULT_API_BASE),
@@ -899,6 +906,8 @@ class AvdbImportController
         $deletedQueueRows = $this->deleteAvdbQueueRows();
         AvdbDurationBackfill::requestStopWorkers();
         AvdbDurationBackfill::clearPriorityQueue();
+        // "Clean All" is the reset: let items an admin deleted be imported again (IMPORTERS-4).
+        ImportTombstones::clearSource(ImportTombstones::SOURCE_AVDB);
 
         $videoIds = Video::withTrashed()->whereNotNull('avdb_id')->pluck('id')->map(fn ($id) => (int) $id)->all();
         $count = count($videoIds);
@@ -919,62 +928,80 @@ class AvdbImportController
             ]);
         }
 
-        $thumbnailFiles = DB::table('thumbnails')
-            ->whereIn('video_id', $videoIds)
-            ->whereNotNull('file')
-            ->pluck('file')
-            ->filter()
-            ->all();
+        // IMPORTERS-7: delete in id batches, never one whereIn over every id. A site with more than ~65k imported
+        // videos would otherwise overflow the database's bound-parameter limit on the first query here and delete
+        // nothing — after clean() had already stopped the runs and removed the queued jobs, leaving an inconsistent
+        // state.
+        $idChunks = array_chunk($videoIds, self::DELETE_ID_CHUNK);
 
-        $deletedTags = DB::transaction(function () use ($videoIds): int {
-            $candidateTagIds = DB::table('video_tags')
-                ->whereIn('video_id', $videoIds)
-                ->pluck('tag_id')
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->values()
-                ->all();
-
-            DB::table('video_translations')->whereIn('video_id', $videoIds)->delete();
-            DB::table('video_tags')->whereIn('video_id', $videoIds)->delete();
-            DB::table('thumbnails')->whereIn('video_id', $videoIds)->delete();
-            DB::table('views')->whereIn('video_id', $videoIds)->delete();
-            if (Schema::hasTable('video_view_daily_stats')) {
-                DB::table('video_view_daily_stats')->whereIn('video_id', $videoIds)->delete();
+        $thumbnailFiles = [];
+        foreach ($idChunks as $chunk) {
+            foreach (DB::table('thumbnails')->whereIn('video_id', $chunk)->whereNotNull('file')->pluck('file') as $file) {
+                if ($file !== null && $file !== '') {
+                    $thumbnailFiles[] = $file;
+                }
             }
-            DB::table('comments')->whereIn('video_id', $videoIds)->delete();
-            DB::table('subtitles')->whereIn('video_id', $videoIds)->delete();
-            DB::table('playlist_has_videos')->whereIn('video_id', $videoIds)->delete();
-            DB::table('playback_progress_signals')->whereIn('video_id', $videoIds)->delete();
-            DB::table('featured_content')->whereIn('video_id', $videoIds)->delete();
-            DB::table('interactions')->where('likeable_type', Video::class)->whereIn('likeable_id', $videoIds)->delete();
-            DB::table('reports')->where('reportable_type', Video::class)->whereIn('reportable_id', $videoIds)->delete();
-            DB::table('videos')->whereIn('id', $videoIds)->delete();
+        }
+
+        $deletedTags = DB::transaction(function () use ($idChunks): int {
+            $hasDailyStats = Schema::hasTable('video_view_daily_stats');
+            $candidateTagIds = [];
+
+            foreach ($idChunks as $chunk) {
+                foreach (DB::table('video_tags')->whereIn('video_id', $chunk)->pluck('tag_id') as $tagId) {
+                    $candidateTagIds[(int) $tagId] = true;
+                }
+            }
+
+            foreach ($idChunks as $chunk) {
+                DB::table('video_translations')->whereIn('video_id', $chunk)->delete();
+                DB::table('video_tags')->whereIn('video_id', $chunk)->delete();
+                DB::table('thumbnails')->whereIn('video_id', $chunk)->delete();
+                DB::table('views')->whereIn('video_id', $chunk)->delete();
+                if ($hasDailyStats) {
+                    DB::table('video_view_daily_stats')->whereIn('video_id', $chunk)->delete();
+                }
+                DB::table('comments')->whereIn('video_id', $chunk)->delete();
+                DB::table('subtitles')->whereIn('video_id', $chunk)->delete();
+                DB::table('playlist_has_videos')->whereIn('video_id', $chunk)->delete();
+                DB::table('playback_progress_signals')->whereIn('video_id', $chunk)->delete();
+                DB::table('featured_content')->whereIn('video_id', $chunk)->delete();
+                DB::table('interactions')->where('likeable_type', Video::class)->whereIn('likeable_id', $chunk)->delete();
+                DB::table('reports')->where('reportable_type', Video::class)->whereIn('reportable_id', $chunk)->delete();
+                DB::table('videos')->whereIn('id', $chunk)->delete();
+            }
 
             if ($candidateTagIds === []) {
                 return 0;
             }
 
-            $orphanTagIds = DB::table('tags')
-                ->whereIn('id', $candidateTagIds)
-                ->whereNotExists(function ($query) {
-                    $query->selectRaw('1')
-                        ->from('video_tags')
-                        ->whereColumn('video_tags.tag_id', 'tags.id');
-                })
-                ->pluck('id')
-                ->map(fn ($id) => (int) $id)
-                ->all();
+            $hasTagTranslations = DB::getSchemaBuilder()->hasTable('tag_translations');
+            $deleted = 0;
 
-            if ($orphanTagIds === []) {
-                return 0;
+            foreach (array_chunk(array_keys($candidateTagIds), self::DELETE_ID_CHUNK) as $tagChunk) {
+                $orphanTagIds = DB::table('tags')
+                    ->whereIn('id', $tagChunk)
+                    ->whereNotExists(function ($query) {
+                        $query->selectRaw('1')
+                            ->from('video_tags')
+                            ->whereColumn('video_tags.tag_id', 'tags.id');
+                    })
+                    ->pluck('id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+
+                if ($orphanTagIds === []) {
+                    continue;
+                }
+
+                if ($hasTagTranslations) {
+                    DB::table('tag_translations')->whereIn('tag_id', $orphanTagIds)->delete();
+                }
+
+                $deleted += (int) DB::table('tags')->whereIn('id', $orphanTagIds)->delete();
             }
 
-            if (DB::getSchemaBuilder()->hasTable('tag_translations')) {
-                DB::table('tag_translations')->whereIn('tag_id', $orphanTagIds)->delete();
-            }
-
-            return (int) DB::table('tags')->whereIn('id', $orphanTagIds)->delete();
+            return $deleted;
         });
 
         foreach ($thumbnailFiles as $file) {

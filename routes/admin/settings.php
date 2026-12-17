@@ -6,6 +6,7 @@
 use App\Http\Controllers\Admin\MoneyController;
 use App\Http\Controllers\Admin\SettingsController;
 use App\Http\Controllers\Admin\SettingsPageController;
+use App\Http\Controllers\Admin\Upload18DiagnosticsController;
 
 // One save for pages that mix settings groups. The legacy PUT /admin/settings/update/{group}
 // stays as it is for fleet scripts and the old settings page.
@@ -27,6 +28,16 @@ Route::post('/settings/upload', [SettingsPageController::class, 'upload'])->name
 Route::post('/settings/maintenance/reveal', [SettingsPageController::class, 'revealMaintenanceSecret'])
     ->middleware('throttle:admin-secret-reveal')
     ->name('settings.maintenance.reveal');
+
+// Settings > Videos & uploads > Upload18 connection: the owner's "Check connection" and "Show this server's public IP"
+// buttons (Upload18DiagnosticsController). "Check connection" asks Upload18's /keyinfo once; "Show this server's public
+// IP" asks api.ipify.org and api64.ipify.org once each (its answer is kept ten minutes). Neither returns the key. The
+// controller allows each button six presses a minute per administrator, with its own counter and the site's "Too many
+// tries" answer in the admin's language (an inline throttle would share one counter across routes and answer in English).
+Route::post('/settings/upload18/check', [Upload18DiagnosticsController::class, 'check'])
+    ->name('settings.upload18.check');
+Route::post('/settings/upload18/detect-ip', [Upload18DiagnosticsController::class, 'detectIp'])
+    ->name('settings.upload18.detect-ip');
 
 Route::get('/settings/{page}', [SettingsPageController::class, 'show'])
     ->whereIn('page', array_keys(SettingsPageController::PAGES))

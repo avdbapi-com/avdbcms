@@ -24,6 +24,10 @@ final class AuditActions
         'update.backup_deleted' => 'Update backup deleted',
         'update.texts' => 'Update: language texts corrected',
         'update.upload18_key' => 'Update: Upload18 key replaced',
+        // the 1.3.0 move of Upload18 to upload18.to (the update migrations 2026_12_17_000100, 000300 and 000500)
+        'update.upload18_links' => 'Update: Upload18 addresses moved to upload18.to',
+        'update.upload18_embed_codes' => 'Update: Upload18 play links stored as video ids',
+        'update.upload18_settings' => 'Update: new Upload18 settings added',
         'update.homepage_feed_list_ad' => 'Update: list ad of the main homepage list',
         'update.telegram_links' => 'Update: new Telegram links',
         'update.publish_dates' => 'Update: publish dates of scheduled videos',

@@ -25,6 +25,17 @@ class RouteServiceProvider extends ServiceProvider
     public const string HOME = '/profile';
 
     /**
+     * The pieces of a server-fallback upload (videos.upload18.chunk, MEDIA-8), per file and per member and minute. A
+     * piece is at most 5 MB (VideoController::getUploadConfig(): server_chunk_size) and the browser sends them one after
+     * the other, so 600 a minute for a file keeps up with about a 400 Mbit/s connection and a large file never stalls,
+     * while 1,200 a minute for the member (about two files at full speed) bounds what made-up piece identifiers can
+     * write, each of which still opens a bucket of its own (security plan S28).
+     */
+    private const int UPLOAD_CHUNKS_PER_FILE_PER_MINUTE = 600;
+
+    private const int UPLOAD_CHUNKS_PER_MEMBER_PER_MINUTE = 1200;
+
+    /**
      * Define your route model bindings, pattern filters, and other route configuration.
      *
      * @return void
@@ -113,16 +124,29 @@ class RouteServiceProvider extends ServiceProvider
 
         RateLimiter::for('upload', function (Request $request) {
             $requester = $this->requesterRateLimitKey($request);
-            $respond = fn (Request $request, array $headers) => $this->response($request, $headers);
+            // The upload config answers every refusal in one shape (AVDBCMS 1.3.0, CONTRACT_130 §2: error, code,
+            // retry_after), and this shared limit can answer before the config's own per-member limit does.
+            $respond = $request->routeIs('videos.upload18.config')
+                ? fn (Request $request, array $headers) => $this->uploadConfigResponse($request, $headers)
+                : fn (Request $request, array $headers) => $this->response($request, $headers);
 
-            // One bucket per member (security plan S28). Only the pieces of a file stored on this server keep one bucket
-            // per file, as before (a file sends many pieces under one identifier); a made-up identifier on any other
-            // route no longer opens a fresh bucket.
-            $key = $request->routeIs('videos.upload18.chunk')
-                ? $requester.'|'.hash('sha256', (string) $request->input('resumableIdentifier'))
-                : $requester;
+            // The pieces of a file sent to this server (the opt-in server fallback): one 5 MB piece per request, so the
+            // member's once-per-action upload limit (default 10 a minute) stopped any file past about 50 MB with no way
+            // to resume (MEDIA-8). They have their own allowance: a bucket per file that keeps up with a fast
+            // connection, under a ceiling for the member across all their files, and they never use up the member's
+            // upload actions.
+            if ($request->routeIs('videos.upload18.chunk')) {
+                $file = $requester.'|'.hash('sha256', (string) $request->input('resumableIdentifier'));
 
-            $limits = [Limit::perMinute($this->configuredRateLimit('upload_rate_limit', 10, 1000))->by($key)->response($respond)];
+                return [
+                    Limit::perMinute(self::UPLOAD_CHUNKS_PER_FILE_PER_MINUTE)->by($file)->response($respond),
+                    Limit::perMinute(self::UPLOAD_CHUNKS_PER_MEMBER_PER_MINUTE)->by($requester.'|upload-chunks')->response($respond),
+                ];
+            }
+
+            // One bucket per member for the upload actions (config, status, pending, complete, the draft's checks;
+            // security plan S28): a made-up identifier never opens a fresh bucket here.
+            $limits = [Limit::perMinute($this->configuredRateLimit('upload_rate_limit', 10, 1000))->by($requester)->response($respond)];
 
             if ($request->routeIs('videos.generate-server-thumbnails')) {
                 // ffmpeg on this server: the create page asks once per video.
@@ -244,6 +268,24 @@ class RouteServiceProvider extends ServiceProvider
         }
 
         return back()->with('error', $message);
+    }
+
+    /**
+     * The upload config over the shared upload limit: the same "Too many tries. Wait 42 seconds, then try again." with
+     * the Retry-After header, in the shape of the config's other refusals (CONTRACT_130 §2, VideoController::
+     * uploadConfigError(): error, code "rate_limited", retry_after), so the upload window reads one answer whichever
+     * limit refused.
+     */
+    private function uploadConfigResponse(Request $request, array $headers): JsonResponse
+    {
+        $this->usePageLanguage($request);
+        $seconds = max(1, (int) ($headers['Retry-After'] ?? 60));
+
+        return response()->json([
+            'error' => self::waitMessage($seconds),
+            'code' => 'rate_limited',
+            'retry_after' => $seconds,
+        ], 429, $headers);
     }
 
     /**

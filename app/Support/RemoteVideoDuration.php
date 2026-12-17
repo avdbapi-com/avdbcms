@@ -2,33 +2,35 @@
 
 namespace App\Support;
 
-use GuzzleHttp\Client;
-use GuzzleHttp\Cookie\CookieJar;
-use GuzzleHttp\Pool as GuzzlePool;
-use GuzzleHttp\Psr7\Request;
-use Illuminate\Support\Facades\Http;
-use Psr\Http\Message\ResponseInterface;
-
+/**
+ * Durations for imported AVDB/XVID videos, read from the import feed's own fields (App\Support\DurationParser).
+ *
+ * Up to 1.2.3 this class also fetched the Upload18 player page and its HLS playlists to add up the segment
+ * (#EXTINF) times when the feed gave no duration. AVDBCMS 1.3.0 retires that lookup: Upload18 now plays on
+ * upload18.to, whose player pages answer non-browser clients with a Cloudflare challenge and whose HLS is
+ * signed and bound to the viewer's IP, so a server-side request can never succeed and only wastes the
+ * duration queue (it timed out on every item). The methods other code calls are kept with their old
+ * signatures, but they return feed-based values only and never make a network request. A video whose feed
+ * item carries no running time keeps an empty duration until the feed carries one (the scheduler re-checks
+ * the feed, not the player).
+ */
 final class RemoteVideoDuration
 {
     private const DURATION_FIELDS = ['time', 'duration', 'vod_duration', 'runtime', 'length'];
 
-    private const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-
-    private static array $cache = [];
-
+    /**
+     * The running time of an AVDB feed item in seconds, from its own duration fields; null when the feed
+     * gives none. $allowRemote is kept for callers only — 1.3.0 never looks a duration up remotely.
+     */
     public static function fromAvdbItem(array $item, bool $allowRemote = true): ?int
     {
-        $seconds = self::fromDurationFields($item);
-        if ($seconds !== null || ! $allowRemote) {
-            return $seconds;
-        }
-
-        $playableLink = self::playableLinkFromAvdbItem($item);
-
-        return $playableLink ? self::fromPlayableLink($playableLink) : null;
+        return self::fromDurationFields($item);
     }
 
+    /**
+     * The running time from the feed item's own fields (time / duration / vod_duration / runtime / length),
+     * parsed by DurationParser ("HH:MM:SS", "MM:SS", whole seconds, "1h2m"); null when none is usable.
+     */
     public static function fromDurationFields(array $item): ?int
     {
         foreach (self::DURATION_FIELDS as $field) {
@@ -41,6 +43,12 @@ final class RemoteVideoDuration
         return null;
     }
 
+    /**
+     * The play link of an AVDB feed item (episodes.server_data link_embed, else link_m3u8), unwrapped from an
+     * iframe tag when the feed stored one. The importers turn this into the stored embed code (the Upload18 id
+     * when App\Support\Upload18\Upload18Playback::idFromEmbedCode recognises it); a feed link never teaches the
+     * site Upload18's playback domain. A pure read of the feed item: it makes no request.
+     */
     public static function playableLinkFromAvdbItem(array $item): ?string
     {
         $episodes = $item['episodes'] ?? null;
@@ -74,379 +82,60 @@ final class RemoteVideoDuration
         return null;
     }
 
+    /**
+     * A play link on its own no longer yields a duration: server-side Upload18 playback scraping is retired
+     * in 1.3.0 (see the class note). Kept for callers; always null now, with no network request.
+     */
     public static function fromPlayableLink(string $playableLink): ?int
     {
-        $playableLink = self::normalizePlayableLink($playableLink);
-        if ($playableLink === null) {
-            return null;
-        }
-
-        if (array_key_exists($playableLink, self::$cache)) {
-            return self::$cache[$playableLink];
-        }
-
-        $duration = self::resolvePlayableLinkDuration($playableLink);
-        if ($duration !== null) {
-            self::$cache[$playableLink] = $duration;
-        }
-
-        return $duration;
+        return null;
     }
 
     /**
-     * @param  array<int, array<string, mixed>>  $items
+     * Durations for a batch of AVDB feed items, keyed by AVDB id: each item's own feed duration, or null.
+     * $allowRemote, $concurrency and $timeout are kept for callers only — 1.3.0 makes no remote lookup.
+     *
+     * @param  array<int|string, mixed>  $items
      * @return array<int, int|null>
      */
     public static function fromAvdbItems(array $items, bool $allowRemote = true, int $concurrency = 25, int $timeout = 8): array
     {
         $results = [];
-        $remoteLinks = [];
 
         foreach ($items as $key => $item) {
-            $avdbId = (int) ($item['id'] ?? $key);
+            $avdbId = (int) (is_array($item) ? ($item['id'] ?? $key) : $key);
             if ($avdbId <= 0) {
                 continue;
             }
 
-            $seconds = self::fromDurationFields($item);
-            if ($seconds !== null || ! $allowRemote) {
-                $results[$avdbId] = $seconds;
-
-                continue;
-            }
-
-            $playableLink = self::playableLinkFromAvdbItem($item);
-            if (! $playableLink) {
-                $results[$avdbId] = null;
-
-                continue;
-            }
-
-            $playableLink = self::normalizePlayableLink($playableLink);
-            if (! $playableLink) {
-                $results[$avdbId] = null;
-
-                continue;
-            }
-
-            if (array_key_exists($playableLink, self::$cache)) {
-                $results[$avdbId] = self::$cache[$playableLink];
-
-                continue;
-            }
-
-            $remoteLinks[$avdbId] = $playableLink;
-        }
-
-        if ($remoteLinks !== []) {
-            $results += self::fromPlayableLinks($remoteLinks, $concurrency, $timeout);
+            $results[$avdbId] = is_array($item) ? self::fromDurationFields($item) : null;
         }
 
         return $results;
     }
 
     /**
+     * Retired: a play link no longer resolves to a duration (see the class note). Kept for callers; every id
+     * maps to null and no request is made.
+     *
      * @param  array<int, string>  $linksByAvdbId
      * @return array<int, int|null>
      */
     public static function fromPlayableLinks(array $linksByAvdbId, int $concurrency = 25, int $timeout = 8): array
     {
-        $concurrency = max(1, min(100, $concurrency));
-        $timeout = max(2, min(30, $timeout));
-        if (app()->environment('testing')) {
-            $results = [];
-            foreach ($linksByAvdbId as $avdbId => $playableLink) {
-                $results[(int) $avdbId] = self::fromPlayableLink($playableLink);
-            }
-
-            return $results;
-        }
-
-        $client = new Client([
-            'verify' => false,
-            'timeout' => $timeout,
-            'connect_timeout' => min(5, $timeout),
-            'http_errors' => false,
-        ]);
         $results = [];
-        $cookieJars = [];
-        $embedUrls = [];
-        $playableLinks = [];
-
-        $requests = function () use ($linksByAvdbId, $client, $timeout, &$cookieJars, &$embedUrls, &$playableLinks) {
-            foreach ($linksByAvdbId as $avdbId => $playableLink) {
-                $playableLink = self::normalizePlayableLink($playableLink);
-                if (! $playableLink) {
-                    continue;
-                }
-
-                $embedUrl = self::playerUrl($playableLink);
-                $cookieJars[$avdbId] = new CookieJar;
-                $embedUrls[$avdbId] = $embedUrl;
-                $playableLinks[$avdbId] = $playableLink;
-
-                yield $avdbId => fn () => $client->sendAsync(
-                    new Request('GET', $embedUrl, self::headers($embedUrl, true)),
-                    [
-                        'cookies' => $cookieJars[$avdbId],
-                        'verify' => false,
-                        'timeout' => $timeout,
-                        'connect_timeout' => min(5, $timeout),
-                        'http_errors' => false,
-                    ]
-                );
-            }
-        };
-
-        $pool = new GuzzlePool($client, $requests(), [
-            'concurrency' => $concurrency,
-            'fulfilled' => function (ResponseInterface $response, int $avdbId) use (&$results, &$cookieJars, &$embedUrls, &$playableLinks, $timeout): void {
-                $duration = null;
-                if ($response->getStatusCode() >= 200 && $response->getStatusCode() < 300) {
-                    $html = self::normalizeHtml((string) $response->getBody());
-                    foreach (self::streamCandidates($html, $embedUrls[$avdbId] ?? '') as $streamUrl) {
-                        $duration = self::durationFromPlaylistUrl(
-                            $streamUrl,
-                            $embedUrls[$avdbId] ?? self::refererFor($streamUrl),
-                            $cookieJars[$avdbId] ?? new CookieJar,
-                            0,
-                            $timeout
-                        );
-                        if ($duration !== null) {
-                            break;
-                        }
-                    }
-                }
-
-                $playableLink = $playableLinks[$avdbId] ?? null;
-                if ($playableLink && $duration !== null) {
-                    self::$cache[$playableLink] = $duration;
-                }
-                $results[$avdbId] = $duration;
-            },
-            'rejected' => function (mixed $reason, int $avdbId) use (&$results, &$playableLinks): void {
-                $playableLink = $playableLinks[$avdbId] ?? null;
-                if ($playableLink) {
-                    unset(self::$cache[$playableLink]);
-                }
-                $results[$avdbId] = null;
-            },
-        ]);
-
-        $pool->promise()->wait();
 
         foreach ($linksByAvdbId as $avdbId => $playableLink) {
-            if (! array_key_exists($avdbId, $results)) {
-                $results[(int) $avdbId] = null;
-            }
+            $results[(int) $avdbId] = null;
         }
 
         return $results;
     }
 
-    private static function resolvePlayableLinkDuration(string $playableLink): ?int
-    {
-        if (self::isHlsUrl($playableLink)) {
-            return self::durationFromPlaylistUrl($playableLink, self::refererFor($playableLink), new CookieJar);
-        }
-
-        $embedUrl = self::playerUrl($playableLink);
-        $cookieJar = new CookieJar;
-
-        try {
-            $response = Http::timeout(15)
-                ->withOptions(['verify' => false, 'cookies' => $cookieJar])
-                ->withHeaders(self::headers($embedUrl, true))
-                ->get($embedUrl);
-        } catch (\Throwable) {
-            return null;
-        }
-
-        if (! $response->successful()) {
-            return null;
-        }
-
-        $html = self::normalizeHtml($response->body());
-        foreach (self::streamCandidates($html, $embedUrl) as $streamUrl) {
-            $duration = self::durationFromPlaylistUrl($streamUrl, $embedUrl, $cookieJar);
-            if ($duration !== null) {
-                return $duration;
-            }
-        }
-
-        return null;
-    }
-
-    private static function durationFromPlaylistUrl(string $url, string $referer, CookieJar $cookieJar, int $depth = 0, int $timeout = 20): ?int
-    {
-        try {
-            $response = Http::timeout(max(2, min(30, $timeout)))
-                ->withOptions(['verify' => false, 'cookies' => $cookieJar])
-                ->withHeaders(self::headers($referer))
-                ->get($url);
-        } catch (\Throwable) {
-            return null;
-        }
-
-        if (! $response->successful()) {
-            return null;
-        }
-
-        $body = $response->body();
-        if (! str_contains($body, '#EXTM3U')) {
-            return null;
-        }
-
-        $seconds = self::durationFromPlaylistBody($body);
-        if ($seconds !== null) {
-            return $seconds;
-        }
-
-        if ($depth >= 2) {
-            return null;
-        }
-
-        foreach (self::variantPlaylistCandidates($body, $url) as $variantUrl) {
-            $seconds = self::durationFromPlaylistUrl($variantUrl, $referer, $cookieJar, $depth + 1, $timeout);
-            if ($seconds !== null) {
-                return $seconds;
-            }
-        }
-
-        return null;
-    }
-
-    private static function durationFromPlaylistBody(string $body): ?int
-    {
-        if (! preg_match_all('/#EXTINF:([0-9]+(?:\.[0-9]+)?)/i', $body, $matches)) {
-            return null;
-        }
-
-        $seconds = 0.0;
-        foreach ($matches[1] as $duration) {
-            $seconds += (float) $duration;
-        }
-
-        $rounded = (int) round($seconds);
-
-        return $rounded > 0 ? $rounded : null;
-    }
-
-    private static function variantPlaylistCandidates(string $body, string $playlistUrl): array
-    {
-        if (! str_contains($body, '#EXT-X-STREAM-INF')) {
-            return [];
-        }
-
-        $candidates = [];
-        foreach (preg_split('/\R/', $body) ?: [] as $line) {
-            $line = trim($line);
-            if ($line === '' || str_starts_with($line, '#')) {
-                continue;
-            }
-
-            $candidates[] = self::absoluteUrl($line, $playlistUrl);
-        }
-
-        return array_values(array_unique($candidates));
-    }
-
-    private static function streamCandidates(string $html, string $embedUrl): array
-    {
-        $patterns = [
-            '/PLAYER_CONFIG\s*=\s*\{.*?m3u8\s*:\s*(["\'])(.*?)\1/is' => 2,
-            '/m3u8\s*[:=]\s*["\']([^"\']+)["\']/i' => 1,
-            '/file\s*:\s*["\']([^"\']+(?:\.m3u8|\.mp4|token_hash)[^"\']*)["\']/i' => 1,
-            '/"file"\s*:\s*"([^"]+(?:\.m3u8|\.mp4|token_hash)[^"]*)"/i' => 1,
-            '/source\s*:\s*["\']([^"\']+(?:\.m3u8|\.mp4|token_hash)[^"\']*)["\']/i' => 1,
-            '/src\s*:\s*["\']([^"\']+(?:\.m3u8|\.mp4|token_hash)[^"\']*)["\']/i' => 1,
-            '/sources\s*:\s*\[\s*\{\s*file\s*:\s*["\']([^"\']+)["\']/i' => 1,
-            '/((?:https?:)?\/\/[^\s"\']+(?:\.m3u8|token_hash)[^\s"\']*)/i' => 1,
-        ];
-
-        $candidates = [];
-        foreach ($patterns as $pattern => $group) {
-            if (! preg_match_all($pattern, $html, $matches, PREG_SET_ORDER)) {
-                continue;
-            }
-
-            foreach ($matches as $match) {
-                $url = trim((string) ($match[$group] ?? ''));
-                if ($url !== '') {
-                    $candidates[] = self::absoluteUrl($url, $embedUrl);
-                }
-            }
-        }
-
-        return array_values(array_unique($candidates));
-    }
-
-    private static function playerUrl(string $playableLink): string
-    {
-        if (str_starts_with($playableLink, 'http://') || str_starts_with($playableLink, 'https://')) {
-            return $playableLink;
-        }
-
-        return "https://upload18.org/play/index/{$playableLink}";
-    }
-
-    private static function refererFor(string $url): string
-    {
-        $parts = parse_url($url);
-        $scheme = $parts['scheme'] ?? 'https';
-        $host = $parts['host'] ?? 'upload18.org';
-
-        return "{$scheme}://{$host}/";
-    }
-
-    private static function absoluteUrl(string $url, string $baseUrl): string
-    {
-        $url = html_entity_decode(trim(str_replace('\/', '/', $url)), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-
-        if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
-            return $url;
-        }
-
-        if (str_starts_with($url, '//')) {
-            return 'https:'.$url;
-        }
-
-        $base = parse_url($baseUrl);
-        $scheme = $base['scheme'] ?? 'https';
-        $host = $base['host'] ?? 'upload18.org';
-
-        if (str_starts_with($url, '/')) {
-            return "{$scheme}://{$host}{$url}";
-        }
-
-        $path = $base['path'] ?? '/';
-        $lastSlash = strrpos($path, '/');
-        $directory = $lastSlash === false ? '' : rtrim(substr($path, 0, $lastSlash), '/');
-
-        return "{$scheme}://{$host}{$directory}/{$url}";
-    }
-
-    private static function isHlsUrl(string $url): bool
-    {
-        $url = strtolower($url);
-
-        return str_contains($url, '.m3u8')
-            || str_contains($url, '/play/token_hash')
-            || str_contains($url, 'm3u8');
-    }
-
-    private static function headers(string $referer, bool $embedPage = false): array
-    {
-        return [
-            'User-Agent' => self::USER_AGENT,
-            'Referer' => $embedPage ? 'https://upload18.org/' : $referer,
-            'Origin' => 'https://upload18.org',
-            'Accept' => '*/*',
-            'Sec-Fetch-Dest' => 'empty',
-            'Sec-Fetch-Mode' => 'cors',
-        ];
-    }
-
+    /**
+     * Clean a feed play value into a bare URL: unwrap an <iframe src="…"> the feed may have stored, trim; null
+     * when empty.
+     */
     private static function normalizePlayableLink(mixed $value): ?string
     {
         $value = trim((string) $value);
@@ -459,10 +148,5 @@ final class RemoteVideoDuration
         }
 
         return trim($value) !== '' ? trim($value) : null;
-    }
-
-    private static function normalizeHtml(string $html): string
-    {
-        return html_entity_decode(str_replace('\/', '/', $html), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     }
 }

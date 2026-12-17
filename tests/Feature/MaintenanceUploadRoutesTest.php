@@ -61,6 +61,9 @@ class MaintenanceUploadRoutesTest extends TestCase
 
     public function test_an_upload_that_is_running_still_passes(): void
     {
+        // The status route checks the saved key first now (1.3.0): a key makes the empty request answer its own 422
+        // ("a video id is required") on and off maintenance, rather than the "no key" 503, and still reaches no Upload18.
+        config(['services.upload18.api_key' => 'maint-test-key']);
         $member = User::factory()->create();
         $draft = Video::factory()->for($member)->withStatus(VideoStatus::DRAFT)->create();
 
@@ -70,7 +73,7 @@ class MaintenanceUploadRoutesTest extends TestCase
             ['POST', '/api/videos/upload18/pending'],
             ['POST', '/api/videos/upload18/chunk'],
             ['POST', '/api/videos/upload18/complete'],
-            ['GET', '/api/videos/upload18/status?uploadId=missing'],
+            ['GET', '/api/videos/upload18/status'],
             ['GET', '/api/videos/'.$draft->id.'/create-status'],
         ] as [$method, $uri]) {
             $open = $this->actingAs($member, 'sanctum')->json($method, $uri, []);

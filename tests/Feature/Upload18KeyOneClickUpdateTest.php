@@ -28,8 +28,9 @@ use Tests\TestCase;
  * the key those versions shipped. That version's own updater (the files it shipped, byte for byte: Updater120/121/122)
  * runs every step up to the swap (download from GitHub, checksum, unpack, backup, swap through its maintenance hook);
  * it never writes database/install/, so the site keeps its old example.sql. This version's Finish runs the database
- * step, and migration 2026_10_25_140100_replace_retired_upload18_key must find the shipped key in the update zip that the
- * old steps left in the work folder (plan.json as the old code wrote it), with ZipArchive and with PharData.
+ * step, and migration 2026_10_25_140100_replace_retired_upload18_key (which in 1.3.0 CLEARS the key via
+ * BundledKey::replaceRetired(), matching it by its RETIRED_SHA256 hash) empties the stored key, so the owner adds their
+ * own IP-whitelisted key. The package's own example.sql key is never read any more.
  *
  * Made-up keys only: no real key is in this test.
  */
@@ -52,55 +53,43 @@ class Upload18KeyOneClickUpdateTest extends TestCase
         $this->makeKeySite();
 
         BundledKey::$retiredHashes = [hash('sha256', self::RETIRED)];
-        BundledKey::$exampleSqlPath = $this->box->root.'/database/install/example.sql';
-        BundledKey::$updatePaths = $this->box->paths();
     }
 
     protected function tearDown(): void
     {
         BundledKey::$retiredHashes = null;
-        BundledKey::$exampleSqlPath = null;
-        BundledKey::$updatePaths = null;
-        BundledKey::$withoutZipArchive = false;
         $this->removeSite();
 
         parent::tearDown();
     }
 
-    public function test_an_update_from_1_2_2_gives_a_site_with_the_retired_key_the_shipped_one(): void
+    public function test_an_update_from_1_2_2_clears_a_site_still_on_the_retired_key(): void
     {
         $this->updateWith(Updater122::updater($this->box->paths(), $this->database, AppVersion::CURRENT));
     }
 
-    public function test_an_update_from_1_2_1_gives_a_site_with_the_retired_key_the_shipped_one(): void
+    public function test_an_update_from_1_2_1_clears_a_site_still_on_the_retired_key(): void
     {
         $this->updateWith(Updater121::updater($this->box->paths(), $this->database, AppVersion::CURRENT));
     }
 
-    public function test_an_update_from_1_2_0_gives_a_site_with_the_retired_key_the_shipped_one(): void
+    public function test_an_update_from_1_2_0_clears_a_site_still_on_the_retired_key(): void
     {
         $this->updateWith(Updater120::updater($this->box->paths(), $this->database, AppVersion::CURRENT));
-    }
-
-    public function test_a_host_without_zip_archive_reads_the_key_with_phar_data(): void
-    {
-        BundledKey::$withoutZipArchive = true;
-
-        $this->updateWith(Updater122::updater($this->box->paths(), $this->database, AppVersion::CURRENT));
     }
 
     public function test_an_owners_own_key_stays_through_the_update(): void
     {
         $this->storedKey('u18r_OwnersOwnRestrictedKey00000000000000000');
 
-        $this->updateWith(Updater122::updater($this->box->paths(), $this->database, AppVersion::CURRENT), replaced: false);
+        $this->updateWith(Updater122::updater($this->box->paths(), $this->database, AppVersion::CURRENT), cleared: false);
 
         $this->assertSame('u18r_OwnersOwnRestrictedKey00000000000000000', $this->value());
     }
 
-    private function updateWith(object $old, bool $replaced = true): void
+    private function updateWith(object $old, bool $cleared = true): void
     {
-        if ($replaced) {
+        if ($cleared) {
             $this->storedKey(self::RETIRED);
         }
 
@@ -127,12 +116,13 @@ class Upload18KeyOneClickUpdateTest extends TestCase
 
         $actions = array_column($this->auditRows(), 'action');
 
-        if ($replaced) {
-            $this->assertSame(self::SHIPPED, $this->value());
-            $this->assertSame(self::SHIPPED, Setting::getGroup('uploads')['upload18_api_key']);
+        if ($cleared) {
+            // 1.3.0 clears the retired key (it is never read from the package any more); the owner adds their own.
+            $this->assertSame('', $this->value());
+            $this->assertSame('', Setting::getGroup('uploads')['upload18_api_key']);
             $this->assertContains(BundledKey::AUDIT_ACTION, $actions, 'Tools > Logs > Admin actions lists update.upload18_key');
             $details = (string) DB::table('admin_audit_logs')->where('action', BundledKey::AUDIT_ACTION)->value('details');
-            $this->assertStringNotContainsString(self::SHIPPED, $details);
+            $this->assertStringNotContainsString(self::SHIPPED, $details, 'the package key is never read nor logged');
             $this->assertStringNotContainsString(self::RETIRED, $details);
         } else {
             $this->assertNotContains(BundledKey::AUDIT_ACTION, $actions);

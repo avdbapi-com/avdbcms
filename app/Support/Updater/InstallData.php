@@ -10,7 +10,8 @@ use ZipArchive;
  * database/install/example.sql: the data a new install starts with when the installer imports the bundled database.
  * Updates never write database/install/ (Manifest::preserved(): a site may keep its own install data there), so a
  * site updated with one click kept the copy of the release it was installed with, and a new install made later from
- * that folder imported old data (up to 1.2.2: the retired Upload18 key, so no uploads).
+ * that folder imported old data (up to 1.2.2: the retired Upload18 key; 1.2.3: Upload18's old address and the shared key
+ * Upload18 now refuses, so no uploads either).
  *
  * The one-click update's Finish (Updater::refreshInstallData()) gives a site whose example.sql is still exactly a copy
  * an earlier release shipped (SHIPPED, line endings aside) the copy of this release, read from the update's zip (its
@@ -24,7 +25,9 @@ final class InstallData
 
     /**
      * SHA-256 of example.sql, with line endings as "\n", as each earlier release shipped it: the community packages up
-     * to v7.1, AVDBCMS 1.2.0 and 1.2.1 (the same file), 1.2.2. The copy of this release comes from its own zip.
+     * to v7.1, AVDBCMS 1.2.0 and 1.2.1 (the same file), 1.2.2, and 1.2.3 (the same file in every build of its full and
+     * update packages, INSTALLER_UPDATER-5). Existing entries are never removed or reordered. The copy of this release
+     * comes from its own zip.
      */
     public const SHIPPED = [
         'f4d266d09caf20843f6f60c31e99335569490ba021b95f52b0a126a6d3f7b7ed', // community package (first, canary)
@@ -35,6 +38,7 @@ final class InstallData
         'dc390ef21e9e057d8d32133e853c3c7a5fb659d93935c80292dae11af9b22048', // community packages v7, v7.1
         '3e938eec8a2dbb17dab7c8204c44171fc610fd4cb1d633f8a1612049232dc136', // AVDBCMS 1.2.0 and 1.2.1
         'a3c3b24acda63fe3ca75ee1d622a18b7e4fa77234887fbc781982a6383ddf829', // AVDBCMS 1.2.2
+        '7f4d46ae2f6273da9f78b860f6285ba90e2c4f615bf7a0ef0296609b5b95eb40', // AVDBCMS 1.2.3 (all builds)
     ];
 
     /** A bigger entry is not install data (the file is about 140 KB). */

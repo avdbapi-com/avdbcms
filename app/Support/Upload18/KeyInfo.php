@@ -7,19 +7,16 @@ use Illuminate\Support\Facades\Cache;
 use Throwable;
 
 /**
- * What the saved Upload18 key may do, as Upload18's GET /keyinfo says (API V2.1): a master key (every permission), a
- * restricted key with some of Upload, Read, Edit and Delete, or an upload token. Asked at most about once a day per key
- * (cached by the key's SHA-256, never the key itself); an answer that could not be had is asked again after 10 minutes.
- * One ask waits 4 seconds at most (Upload18Service::keyInfo()).
+ * What the saved Upload18 key may do, as Upload18's GET /keyinfo says (API v2.2): a master key (every permission, but
+ * Upload18 no longer lets a master key call the API), a restricted key with some of Upload, Read, Edit and Delete, or a
+ * key Upload18 refuses (wrong, no IP whitelist, caller IP not on the whitelist, master disabled, account unverified,
+ * missing a permission). Asked at most about once a day per key (cached by the key's SHA-256, never the key itself); an
+ * answer that could not be had is asked again after 10 minutes. One ask waits 4 seconds at most.
  *
- * Used for two things:
- *  - allowsBrowserFallback() (forService(): a current answer): when Upload18 cannot make an upload token, the browser may
- *    get the key itself only when it is a restricted key with no more than Upload + Read (Upload18's documented "option
- *    1"); never a master key or a key that can edit or delete;
- *  - problems() (forCard()): the warnings on Settings > Videos & uploads > Upload18 connection. The card never waits for
- *    Upload18 once a key was checked: it shows the last answer (kept a week) and asks again after the page was sent when
- *    that answer is older than a day. Only a key never checked before (the owner just saved it) is asked while the page
- *    is made, so the owner sees at once what the new key may do.
+ * Only the Upload18 connection card uses it now (1.3.0): the browser never gets the key or a token, so there is no
+ * browser fallback. problems() lists what the card warns about; error()/clientIp() give the card Upload18's own reason and
+ * the server IP to whitelist. The cache never stores the key — only the status, key type, scopes, the refusal code and the
+ * server's own public IP that Upload18 reported (safe to keep; it is this server's address, not a member's).
  */
 final class KeyInfo
 {
@@ -32,7 +29,7 @@ final class KeyInfo
 
     public const OK = 'ok';
 
-    /** Upload18 refused the key (wrong, revoked or regenerated). */
+    /** Upload18 refused the key (wrong, no/foreign IP, master disabled, unverified, missing a permission). */
     public const INVALID = 'invalid';
 
     /** No answer, or one this version cannot read. */
@@ -47,6 +44,7 @@ final class KeyInfo
         public readonly string $status,
         public readonly string $type,
         public readonly array $scopes,
+        private readonly ?Upload18Error $error = null,
     ) {}
 
     public static function unknown(): self
@@ -54,31 +52,28 @@ final class KeyInfo
         return new self(self::UNKNOWN, '', []);
     }
 
-    public static function invalid(): self
+    public static function invalid(?Upload18Error $error = null): self
     {
-        return new self(self::INVALID, '', []);
+        return new self(self::INVALID, '', [], $error);
     }
 
     /**
-     * Read one /keyinfo answer: {"status":"success","data":{"type":"restricted","scopes":["upload","read"],...}}. The
-     * scopes may also come as a text ("upload,read") or as {"upload": true, ...}; "*" or "all" means every permission.
+     * Read one /keyinfo answer: {"status":"success","data":{"type":"restricted","scopes":["upload","read"],...}} on
+     * success; an error answer (wrong key, no IP whitelist, master disabled, unverified, missing a permission) becomes an
+     * INVALID result that carries Upload18's reason. A retryable or unreadable error becomes UNKNOWN (asked again later).
      */
     public static function fromAnswer(mixed $answer, int $httpStatus = 200): self
     {
-        if ($httpStatus === 401) {
-            return self::invalid();
+        $error = Upload18Error::fromParts($httpStatus, $answer);
+
+        if ($error !== null) {
+            // A key the owner must fix (wrong/foreign IP/no whitelist/master disabled/unverified/missing scope): show it.
+            // A rate limit or a 5xx on /keyinfo says nothing about the key: ask again later.
+            return $error->isKeyProblem() || $httpStatus === 401 ? self::invalid($error) : self::unknown();
         }
 
         if (! is_array($answer) || $httpStatus < 200 || $httpStatus >= 300) {
             return self::unknown();
-        }
-
-        if (strtolower((string) ($answer['status'] ?? '')) === 'error') {
-            $code = strtolower((string) ($answer['error_code'] ?? ''));
-
-            return in_array($code, ['invalid_api_key', 'missing_api_key', 'invalid_upload_token', 'upload_token_expired'], true)
-                ? self::invalid()
-                : self::unknown();
         }
 
         $data = is_array($answer['data'] ?? null) ? $answer['data'] : $answer;
@@ -160,10 +155,10 @@ final class KeyInfo
 
     private static function cacheKey(Upload18Service $upload18): string
     {
-        return 'upload18:keyinfo:v2:'.hash('sha256', $upload18->apiUrl()."\n".$upload18->apiKey());
+        return 'upload18:keyinfo:v3:'.hash('sha256', $upload18->apiUrl()."\n".$upload18->apiKey());
     }
 
-    /** @return array{status: string, type: string, scopes: list<string>, checked_at: int}|null */
+    /** @return array{status: string, type: string, scopes: list<string>, error_code: ?string, http_status: ?int, client_ip: ?string, checked_at: int}|null */
     private static function cached(string $cacheKey): ?array
     {
         try {
@@ -183,10 +178,27 @@ final class KeyInfo
         return $age < 0 || $age >= ($cached['status'] === self::UNKNOWN ? self::RETRY_SECONDS : self::CACHE_SECONDS);
     }
 
-    /** @param  array{status: string, type: string, scopes: array<mixed>}  $cached */
+    /** @param  array{status: string, type: string, scopes: array<mixed>, error_code?: ?string, http_status?: ?int, client_ip?: ?string}  $cached */
     private static function fromCache(array $cached): self
     {
-        return new self((string) $cached['status'], (string) $cached['type'], array_values(array_map('strval', (array) $cached['scopes'])));
+        $error = null;
+        $code = isset($cached['error_code']) ? (string) $cached['error_code'] : '';
+
+        if ($cached['status'] === self::INVALID && ($code !== '' || ! empty($cached['client_ip']))) {
+            $error = new Upload18Error(
+                (int) ($cached['http_status'] ?? 0),
+                $code,
+                '',
+                isset($cached['client_ip']) && $cached['client_ip'] !== '' ? (string) $cached['client_ip'] : null,
+            );
+        }
+
+        return new self(
+            (string) $cached['status'],
+            (string) $cached['type'],
+            array_values(array_map('strval', (array) $cached['scopes'])),
+            $error,
+        );
     }
 
     private static function ask(Upload18Service $upload18, string $cacheKey): self
@@ -217,28 +229,36 @@ final class KeyInfo
         return $this->status === self::OK && in_array($scope, $this->scopes, true);
     }
 
-    /**
-     * A key the browser may get when Upload18 cannot make an upload token: a restricted key that can upload and do at
-     * most Upload + Read. Unknown scopes count as more.
-     */
+    /** Upload18's own error for a refused key (code, the server IP it saw, Retry-After), or null. */
+    public function error(): ?Upload18Error
+    {
+        return $this->error;
+    }
+
+    /** The server's public IP that Upload18 reported for an ip_not_allowed refusal (to add to the key's whitelist). */
+    public function clientIp(): ?string
+    {
+        return $this->error?->clientIp;
+    }
+
+    /** No key ever reaches a browser now (1.3.0): the browser uploads to a signed storage-node URL instead. */
     public function allowsBrowserFallback(): bool
     {
-        return $this->status === self::OK
-            && $this->type === 'restricted'
-            && $this->can('upload')
-            && array_diff($this->scopes, ['upload', 'read']) === [];
+        return false;
     }
 
     /**
-     * What the Upload18 card warns about, most serious first: invalid, master, token, edit_delete, no_upload, no_read.
-     * Empty for a restricted Upload + Read key and when Upload18 could not be asked.
+     * What the Upload18 card warns about, most serious first. For a refused key the one code Upload18 gave
+     * (invalid, master_disabled, ip_whitelist, ip_not_allowed, no_scope, unverified); for an accepted key that is too
+     * powerful or too weak (master, token, edit_delete, no_upload, no_read). Empty for a restricted Upload + Read key and
+     * when Upload18 could not be asked.
      *
      * @return list<string>
      */
     public function problems(): array
     {
         if ($this->status === self::INVALID) {
-            return ['invalid'];
+            return [self::problemForCode($this->error?->code ?? '')];
         }
 
         if ($this->status !== self::OK) {
@@ -270,16 +290,36 @@ final class KeyInfo
         return $problems;
     }
 
+    /** Upload18's refusal code mapped to the card's warning key. */
+    private static function problemForCode(string $code): string
+    {
+        return match ($code) {
+            'master_key_disabled' => 'master_disabled',
+            'ip_whitelist_required' => 'ip_whitelist',
+            'ip_not_allowed' => 'ip_not_allowed',
+            'insufficient_scope' => 'no_scope',
+            'account_unverified', 'api_access_required', 'account_restricted', 'quota_exceeded' => 'unverified',
+            default => 'invalid',
+        };
+    }
+
     /** True when Upload18 confirmed a restricted key with exactly what the site needs. */
     public function isRecommended(): bool
     {
         return $this->status === self::OK && $this->type === 'restricted' && $this->problems() === [];
     }
 
-    /** @return array{status: string, type: string, scopes: list<string>} what the cache keeps (never the key) */
+    /** @return array{status: string, type: string, scopes: list<string>, error_code: ?string, http_status: ?int, client_ip: ?string} what the cache keeps (never the key) */
     public function toArray(): array
     {
-        return ['status' => $this->status, 'type' => $this->type, 'scopes' => $this->scopes];
+        return [
+            'status' => $this->status,
+            'type' => $this->type,
+            'scopes' => $this->scopes,
+            'error_code' => $this->error?->code,
+            'http_status' => $this->error?->httpStatus,
+            'client_ip' => $this->error?->clientIp,
+        ];
     }
 
     /** @return list<string> */

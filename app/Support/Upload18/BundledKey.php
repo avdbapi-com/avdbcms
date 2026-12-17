@@ -3,35 +3,42 @@
 namespace App\Support\Upload18;
 
 use App\Models\Setting;
-use App\Support\Updater\PlanStore;
-use App\Support\Updater\UpdatePaths;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
-use PharData;
 use Throwable;
-use ZipArchive;
 
 /**
- * The Upload18 key that new sites start with (the upload18_api_key row of database/install/example.sql).
+ * The Upload18 key situation for new installs and updates (the upload18_api_key row of database/install/example.sql).
  *
- * AVDBCMS 1.2.0, 1.2.1 and 1.2.2 shipped the account's master key there. Upload18 regenerated it on 25 October 2026, so
- * that key no longer works: sites that still have it cannot upload. From 1.2.3 the package ships a separate restricted
- * key ("AVDBCMS public download": Upload + Read only, and browsers only ever get short-lived upload tokens made with
- * it). replaceRetired() gives a site that still has exactly the retired key the shipped one, read from the package at
- * that moment, so no key is ever written in code: only the SHA-256 of the retired key is kept here. Any other value (an
- * owner's own key, an empty field) is never touched.
+ * AVDBCMS 1.2.0 to 1.2.2 shipped the account's master key there; 1.2.3 shipped a shared restricted key
+ * ("AVDBCMS public download"). Upload18 retired both: the master key was regenerated on 25 October 2026, and from
+ * December 2026 every key must whitelist 1-5 server IPs, so a key shared by many sites answers 403 and can never work
+ * again. From AVDBCMS 1.3.0 the package therefore ships NO key: example.sql's row is blank and shippedKey() is null, so
+ * a new site starts without a key and the owner creates their own restricted key on upload18.to (Settings > Videos &
+ * uploads). The installer still asks shippedKey() (Installer::applyShippedUpload18Key()), so there is one place to ask.
  *
- * Where the shipped key is read: the site's own database/install/example.sql (a new install, a manual update that
- * copied every file), else the update package of the one-click update being finished (the updater never writes
- * database/install/, but its zip, already checked against the release's SHA-256, is still in the work folder while
- * Finish runs the migrations).
+ * replaceRetired() runs on update (the two Upload18 key migrations) and CLEARS a site whose stored upload18_api_key is
+ * still one of the retired/shared keys (its SHA-256 is in RETIRED_SHA256), so an upload fails with a clear "add your own
+ * key" notice instead of a dead key; any other value (the owner's own key, an empty field) is never touched. Only the
+ * SHA-256 of a retired key is ever written in code.
+ *
+ * keyFromSqlStream() reads the upload18_api_key row of an example.sql stream line by line, so a check can confirm that
+ * the install data a release ships holds no key, or none but a retired one.
  */
 final class BundledKey
 {
-    /** SHA-256 of the master key that example.sql of AVDBCMS 1.2.0 to 1.2.2 carried (retired by Upload18). */
+    /**
+     * SHA-256 of every Upload18 key a past AVDBCMS release shipped in database/install/example.sql and that no longer
+     * works, so replaceRetired() clears it on update:
+     *  - the account master key of 1.2.0 to 1.2.2 (Upload18 regenerated it on 25 October 2026);
+     *  - the shared restricted key "AVDBCMS public download" of 1.2.3 (Upload18's December 2026 policy binds every key to
+     *    an IP whitelist, so a key shared by many sites answers 403 ip_whitelist_required and can never work again).
+     * Only the hashes are kept here; the keys themselves are never written in code.
+     */
     public const RETIRED_SHA256 = [
-        'aaa1a909e704524f86bb032188a998c37e0a320e7bb55d1bf54f2aa4b41a0864',
+        'aaa1a909e704524f86bb032188a998c37e0a320e7bb55d1bf54f2aa4b41a0864', // master key, AVDBCMS 1.2.0 to 1.2.2
+        '8f26ce5c5564955b55d98360d24b623bc03e33cd1e1cae5b2c390c337105dc31', // shared restricted key, AVDBCMS 1.2.3
     ];
 
     public const SETTING = 'upload18_api_key';
@@ -40,17 +47,8 @@ final class BundledKey
 
     public const AUDIT_ACTION = 'update.upload18_key';
 
-    private const EXAMPLE_SQL = 'database/install/example.sql';
-
-    /** Tests point these elsewhere; null = the site's own. */
+    /** Tests point this elsewhere; null = RETIRED_SHA256. */
     public static ?array $retiredHashes = null;
-
-    public static ?string $exampleSqlPath = null;
-
-    public static ?UpdatePaths $updatePaths = null;
-
-    /** Tests: read the update package as a host without ZipArchive does (PharData), as the updater can. */
-    public static bool $withoutZipArchive = false;
 
     public static function isRetired(?string $key): bool
     {
@@ -72,8 +70,10 @@ final class BundledKey
     }
 
     /**
-     * The site's upload18_api_key that is still exactly the retired one gets the key the package ships. Returns what
-     * happened: replaced, kept (another value), empty (no key saved), no_shipped_key (the package has no usable key).
+     * Clear a site's upload18_api_key when it is still one of the retired/shared keys AVDBCMS shipped (RETIRED_SHA256):
+     * none can work under Upload18's IP-whitelist policy, so the field is emptied and the owner is told to paste their
+     * own restricted key. Returns what happened: cleared, kept (an owner's own key, left as it is), empty (no key saved).
+     * Safe to run again (an emptied key reads 'empty' then) and on 1.2.0-1.2.3 databases.
      */
     public static function replaceRetired(): string
     {
@@ -95,27 +95,22 @@ final class BundledKey
             return $current === '' ? 'empty' : 'kept';
         }
 
-        $shipped = self::shippedKey();
-
-        if ($shipped === null) {
-            Log::warning('AVDBCMS: the site still has the Upload18 key of 1.2.0-1.2.2 (no longer valid) and the package carries no new one; uploads need a key in Settings > Videos & uploads.');
-
-            return 'no_shipped_key';
-        }
-
         if ($row !== null) {
+            // Only the value read here: a key the owner saved meanwhile is never overwritten.
             $updated = DB::table('settings')
                 ->where('id', $row->id)
                 ->where('value', $stored)
-                ->update(['value' => $shipped, 'updated_at' => now()]);
+                ->update(['value' => '', 'updated_at' => now()]);
 
             if ($updated < 1) {
                 return 'kept';
             }
         } else {
+            // No row, but the effective key (from .env) is retired: a blank row hides it (the database row wins), so the
+            // site stops sending the dead key and shows the owner an empty field to fill in.
             DB::table('settings')->insertOrIgnore([
                 'key' => self::SETTING,
-                'value' => $shipped,
+                'value' => '',
                 'group' => self::GROUP,
                 'created_at' => now(),
                 'updated_at' => now(),
@@ -130,39 +125,29 @@ final class BundledKey
                 DB::table('admin_audit_logs')->insert([
                     'user_id' => null,
                     'action' => self::AUDIT_ACTION,
-                    'details' => 'The Upload18 key that came with AVDBCMS 1.2.0 to 1.2.2 no longer works: the site now uses the new shared AVDBCMS key (Upload + Read only). For your own site, create your own key in Upload18 and paste it in Settings > Videos & uploads.',
+                    'details' => 'The shared Upload18 key that came with AVDBCMS 1.2.x no longer works (Upload18 now requires each site\'s own key with an IP whitelist). Create your own restricted key on upload18.to and paste it in Settings > Videos & uploads.',
                     'ip_address' => null,
                     'user_agent' => null,
                     'created_at' => now(),
                 ]);
             }
 
-            Log::info('AVDBCMS: the retired Upload18 key of 1.2.0-1.2.2 was replaced by the shipped AVDBCMS key.');
+            Log::info('AVDBCMS 1.3.0: the shared/retired Upload18 key was cleared; the site needs its own IP-whitelisted key.');
         } catch (Throwable) {
-            // The record is a courtesy; the key is replaced.
+            // The record is a courtesy; the key is cleared.
         }
 
-        return 'replaced';
+        return 'cleared';
     }
 
     /**
-     * The upload18_api_key the package ships, or null when it ships none this method may use (no file, no row, empty, a
-     * value that cannot be a key, or the retired key itself).
+     * AVDBCMS 1.3.0 ships no bundled Upload18 key (see the class note): Upload18 binds every key to an IP whitelist, so a
+     * shared key can never work on a visitor's site. A new install starts without one and the owner adds their own. This
+     * stays a method (not a constant) so the installer (Installer::applyShippedUpload18Key()) keeps one place to ask; it
+     * simply always answers null now.
      */
     public static function shippedKey(): ?string
     {
-        foreach (self::sources() as $source) {
-            try {
-                $key = $source();
-            } catch (Throwable) {
-                $key = null;
-            }
-
-            if ($key !== null && self::usable($key)) {
-                return $key;
-            }
-        }
-
         return null;
     }
 
@@ -184,102 +169,5 @@ final class BundledKey
         }
 
         return null;
-    }
-
-    /** @return list<callable(): ?string> */
-    private static function sources(): array
-    {
-        return [
-            function (): ?string {
-                $path = self::$exampleSqlPath ?? base_path(self::EXAMPLE_SQL);
-
-                if (! is_file($path)) {
-                    return null;
-                }
-
-                $stream = @fopen($path, 'rb');
-
-                try {
-                    return self::keyFromSqlStream($stream);
-                } finally {
-                    if (is_resource($stream)) {
-                        fclose($stream);
-                    }
-                }
-            },
-            fn (): ?string => self::keyFromUpdatePackage(),
-        ];
-    }
-
-    /** The key in database/install/example.sql of the update package whose Finish is running now. */
-    private static function keyFromUpdatePackage(): ?string
-    {
-        $paths = self::$updatePaths ?? UpdatePaths::forApp();
-        $plan = PlanStore::read($paths->plan());
-
-        if (! is_array($plan) || ($plan['kind'] ?? 'update') !== 'update' || ! in_array($plan['status'] ?? '', ['swapped', 'migrating'], true)) {
-            return null;
-        }
-
-        $job = (string) ($plan['job'] ?? '');
-        $name = (string) ($plan['release']['zip']['name'] ?? '');
-
-        if ($job === '' || $name === '' || str_contains($job, '..') || str_contains($name, '/') || str_contains($name, '\\')) {
-            return null;
-        }
-
-        $zip = $paths->job($job).'/'.$name;
-
-        if (! is_file($zip)) {
-            return null;
-        }
-
-        if (class_exists(ZipArchive::class) && ! self::$withoutZipArchive) {
-            $archive = new ZipArchive();
-
-            if ($archive->open($zip, ZipArchive::RDONLY) !== true) {
-                return null;
-            }
-
-            try {
-                $stream = $archive->getStream(self::EXAMPLE_SQL);
-
-                try {
-                    return self::keyFromSqlStream($stream);
-                } finally {
-                    if (is_resource($stream)) {
-                        fclose($stream);
-                    }
-                }
-            } finally {
-                $archive->close();
-            }
-        }
-
-        if (class_exists(PharData::class)) {
-            $stream = @fopen('phar://'.str_replace('\\', '/', $zip).'/'.self::EXAMPLE_SQL, 'rb');
-
-            try {
-                return self::keyFromSqlStream($stream);
-            } finally {
-                if (is_resource($stream)) {
-                    fclose($stream);
-                }
-            }
-        }
-
-        return null;
-    }
-
-    /** A value that can be an Upload18 key (printable, no spaces or quotes) and is not the retired one. */
-    private static function usable(string $key): bool
-    {
-        $key = trim($key);
-
-        return $key !== ''
-            && strlen($key) >= 16
-            && strlen($key) <= 255
-            && preg_match('/^[A-Za-z0-9._~+\/=-]+$/', $key) === 1
-            && ! self::isRetired($key);
     }
 }

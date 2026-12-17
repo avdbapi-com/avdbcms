@@ -24,6 +24,10 @@ https://github.com/avdbapi-com/avdbcms/releases
   signed out, `/admin` only shows "not found".
 - **Check the free disk space.** An update needs room for the package, its unpacked files and a database backup.
   **Tools › Health check**, tab **Server**, box **Disk Usage** shows how much is free.
+- **For 1.3.0, get your own Upload18 key ready.** The shared key that came with 1.2.x stops working in 1.3.0, so member
+  uploads need a key of your own (AVDB and XVIDAPI imports keep working without one). You can create it before you update
+  and paste it in afterwards: see
+  [AVDBCMS 1.3.0: create your own Upload18 key](#avdbcms-130-create-your-own-upload18-key).
 
 ## Update with one click (from 1.2.0 on)
 
@@ -317,6 +321,68 @@ wording of the new version.
 
 If you turned on maintenance mode in step 3, turn it off now: **Settings › Maintenance mode**, switch it off, then click
 **Save changes**.
+
+## AVDBCMS 1.3.0: create your own Upload18 key
+
+AVDBCMS 1.3.0 moves the Upload18 connection to Upload18's new home, **upload18.to**. Upload18 no longer accepts the shared
+key that AVDBCMS shipped with 1.2.x, and this update removes it, so **member uploads stop until you add your own
+Upload18 key.** The AVDB and XVIDAPI importers do not use an Upload18 key and keep working without one. This is the one
+thing you do by hand for 1.3.0. Nothing else about the player, the embed code or your look changes.
+
+You can create the key before you update and paste it in afterwards. A fresh install needs the same key.
+
+### Step 1. Create the key on upload18.to
+
+1. Sign in at `https://upload18.to` and open the key page (**API › Keys & security**).
+2. Create a **restricted key** and give it the **Upload** and **Read** permissions (nothing more is needed).
+3. Add your server's public IP address to the key's **whitelist**. A restricted key works only from the addresses you
+   list on it (one to five of them). If you do not know your server's address yet, you can add it after you paste the key
+   (Step 2 shows you the address Upload18 saw).
+
+### Step 2. Paste it into AVDBCMS
+
+1. In the admin, open **Settings › Videos & uploads** and, under **Advanced**, the card **Upload18 connection**.
+2. Paste your key and save.
+3. The card checks the key with Upload18 and shows whether it works. If the key is not yet allowed from your server, the
+   card shows **the exact address Upload18 saw your server as** — add that address to the key's whitelist on upload18.to,
+   then press **Check connection** in the card. The button **Show this server's public IP** shows the address without
+   waiting for an error.
+
+### If your server has IPv6
+
+A server with IPv6 may reach Upload18 over its IPv6 address, which is not the IPv4 address you whitelisted. Upload18 then
+refuses the key, and the card says it sees a different address than the one on the whitelist. Two ways to fix it:
+
+- add **both** your IPv4 and IPv6 addresses to the key's whitelist on upload18.to (the card shows each address Upload18
+  saw), or
+- turn on **Connect to Upload18 over IPv4 only** in the card **Upload18 connection**, so your server always reaches
+  Upload18 over its whitelisted IPv4 address.
+
+### If you turned on a Content-Security-Policy
+
+Most sites have not: AVDBCMS keeps its Content-Security-Policy off unless an admin turned it on. If yours is on, the site
+adds what it can by itself, and you add one thing by hand:
+
+- **frame-src:** the site adds Upload18's current playback address by itself, but that player frame then redirects to a
+  **new per-session playback address each time**, which the site cannot know in advance. Allow those in `frame-src`;
+  because the address changes every time, the simplest rule is `frame-src https:` (or add your own host list together with
+  `https:`).
+- **connect-src:** the site adds Upload18's own address (`https://upload18.to`) by itself, and the storage-node address
+  of the **last** upload it handled. Upload18 gives each upload a storage node of its own (these live on `upload18.net`,
+  for example `sv.upload18.net`), so on a site that has not uploaded yet — or when Upload18 hands out a different node
+  than last time — that node may not be in the rule yet, and a browser upload can be blocked. If an upload is blocked
+  under a strict policy, allow the Upload18 storage node in `connect-src`; the simplest rule that covers every node is
+  `connect-src https:`.
+
+After you change the policy, open a video page once and check that the player shows.
+
+There is nothing else to do by hand for 1.3.0.
+
+### Your videos are also listed on Upload18
+
+Upload18 keeps its own public list of the videos in your Upload18 account — a feed on upload18.to that anyone can search
+by name, with no key. This is Upload18's own behaviour, and 1.3.0 does not change it. Making a video private on your site
+does not hide or remove its copy on Upload18; to take a copy down, remove it on Upload18 itself.
 
 ## What an update keeps and what it changes
 

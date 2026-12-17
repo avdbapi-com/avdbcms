@@ -94,7 +94,7 @@ class BlockedWordsSettingTest extends TestCase
         // the old settings page posts its whole Uploads tab without this key
         $this->actingAs($admin)->put(route('admin.settings.update.group', 'uploads'), [
             'upload_max_duration' => 1234, 'upload_allowed_formats' => 'mp4,webm', 'default_video_status' => '0',
-            'thumbnail_width' => 1280, 'thumbnail_height' => 720, 'upload18_api_url' => 'https://upload18.org/api',
+            'thumbnail_width' => 1280, 'thumbnail_height' => 720, 'upload18_api_url' => 'https://upload18.to/api',
             'upload18_default_cid' => 0, 'upload18_default_fid' => 0, 'upload18_default_mycid' => 0,
             'upload18_chunk_size_mb' => 50, 'upload18_thumbnail_count' => 3, 'max_thumbnail_size' => 2048,
         ])->assertSessionHasNoErrors();

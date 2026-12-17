@@ -44,7 +44,7 @@ return [
             'driver' => 'database',
             'table' => 'jobs',
             'queue' => 'default',
-            'retry_after' => (int) env('DATABASE_QUEUE_RETRY_AFTER', 1900),
+            'retry_after' => max(7320, (int) env('DATABASE_QUEUE_RETRY_AFTER', 7320)),
             'after_commit' => false,
         ],
 
@@ -72,7 +72,7 @@ return [
             'driver' => 'redis',
             'connection' => 'queue',
             'queue' => env('REDIS_QUEUE', 'default'),
-            'retry_after' => (int) env('REDIS_QUEUE_RETRY_AFTER', 1900),
+            'retry_after' => max(7320, (int) env('REDIS_QUEUE_RETRY_AFTER', 7320)),
             'block_for' => env('REDIS_QUEUE_BLOCK_FOR', 5),
             'after_commit' => false,
         ],

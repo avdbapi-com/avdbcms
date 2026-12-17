@@ -997,6 +997,12 @@
                         @else
                             <p class="muted" data-scheduler="unknown">Tools &gt; Background jobs &gt; Scheduled tasks in the admin shows how the scheduled tasks (imports, queues, duration backfill, cleanup and email) start on this server, and the cron line to add when they do not run.</p>
                         @endif
+                        {{-- AVDBCMS 1.3.0 ships no shared Upload18 key: Upload18 binds every key to a whitelist of server IPs, so each
+                             site creates its own before members can upload (App\Support\Upload18\BundledKey). --}}
+                        <p class="muted" data-upload18-key="needed">
+                            Member uploads go through this site's own Upload18 key. If you have not added one yet: on upload18.to, create a restricted key with the Upload and Read permissions, add this server's public IP address to the key's whitelist, then paste the key in Settings &gt; Videos &amp; uploads, card Upload18 connection (under Advanced). AVDBCMS ships no shared key, so members cannot upload until a key is saved.
+                        </p>
+                        <p class="footer-note">The card checks the key with Upload18 and can show this server's public IP.</p>
                         <div class="actions">
                             <a href="{{ url('/login') }}" class="btn secondary">Login</a>
                             <a href="{{ url('/admin') }}" class="btn primary">Open Admin</a>

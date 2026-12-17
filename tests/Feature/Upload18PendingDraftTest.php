@@ -33,15 +33,12 @@ class Upload18PendingDraftTest extends TestCase
 
     private const API = 'https://upload18.test/api';
 
-    /** @var array<string, array<string, mixed>> did => the item as Upload18 lists it */
+    /** @var array<string, array<string, mixed>> did => the item as Upload18 lists it and answers for it by did */
     private array $listed = [];
-
-    /** @var array<string, array<string, mixed>> vid => what GET /getvideodetail/{vid} answers (its "data") */
-    private array $detail = [];
 
     private int $listCalls = 0;
 
-    private int $detailCalls = 0;
+    private int $statusCalls = 0;
 
     private bool $upload18Down = false;
 
@@ -64,6 +61,29 @@ class Upload18PendingDraftTest extends TestCase
         Http::fake(function (HttpRequest $request) {
             $url = $request->url();
 
+            // 1.3.0: the status check, the finish and the scheduler look a did up directly (GET /uploadstatus?did=), the
+            // flat status object; no list scan, no getvideodetail fallback. It carries no byte count, so a pending claim is
+            // confirmed by the browser's vid or the length here (the announce confirms by size against /myvideo).
+            if (str_contains($url, '/uploadstatus')) {
+                $this->statusCalls++;
+
+                if ($this->upload18Down) {
+                    return Http::response('Bad gateway', 502);
+                }
+
+                if ($this->emptyAnswers) {
+                    return Http::response('', 200);
+                }
+
+                parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+                $did = (string) ($query['did'] ?? '');
+
+                return isset($this->listed[$did])
+                    ? Http::response(['status' => 'success'] + $this->listed[$did])
+                    : Http::response(['status' => 'error', 'error_code' => 'video_not_found'], 404);
+            }
+
+            // The announce confirms a claim against the account's listing (GET /myvideo), which carries the stored size.
             if (str_contains($url, '/myvideo')) {
                 $this->listCalls++;
 
@@ -78,17 +98,12 @@ class Upload18PendingDraftTest extends TestCase
                 return Http::response(['status' => 'success', 'data' => array_values($this->listed), 'total_page' => 1]);
             }
 
-            if (str_contains($url, '/getvideodetail/')) {
-                $this->detailCalls++;
-                $vid = rawurldecode(basename((string) parse_url($url, PHP_URL_PATH)));
-
-                return isset($this->detail[$vid])
-                    ? Http::response(['status' => 'success', 'data' => $this->detail[$vid]])
-                    : Http::response(['status' => 'error', 'error_code' => 'not_found'], 404);
-            }
-
-            if (str_contains($url, '/uploadtoken')) {
-                return Http::response(['status' => 'success', 'upload_token' => 'u18t_test.token', 'upload_url' => self::API.'/upload']);
+            // The upload config mints a signed storage-node upload URL (POST /directupload); never a key or token.
+            if (str_contains($url, '/directupload')) {
+                return Http::response(['status' => 'success', 'data' => [
+                    'upload_url' => 'https://node.upload18.test/upload?key=signed-node-url',
+                    'expires_at' => now()->addHour()->getTimestamp(),
+                ]]);
             }
 
             if (str_contains($url, '/keyinfo')) {
@@ -248,20 +263,15 @@ class Upload18PendingDraftTest extends TestCase
         $this->assertSame(Upload18Claim::DONE, Upload18Claim::query()->where('did', '9005')->value('state'));
         Event::assertDispatchedTimes(VideoUploaded::class, 1);
 
-        // The browser sent no frames: the minute check never waits for them (ffmpeg can take minutes); its own scheduled
-        // pass makes them (poster cards here: the stream is not reachable in tests).
+        // Server thumbnails from the Upload18 stream are retired in 1.3.0 (the stream is behind Cloudflare and IP-bound):
+        // the finished draft has no generated frames (the browser sent none), the thumbnail task never has work, and the
+        // retired "--thumbnails" pass exits cleanly as a no-op.
         $this->assertSame(0, $video->thumbnails()->where('status', ThumbnailStatus::GENERATED)->count());
         $this->assertTrue((bool) Upload18Claim::query()->where('did', '9005')->value('needs_thumbnails'));
-        $this->assertTrue(\App\Console\Commands\FinishPendingUploads::thumbnailsDue());
+        $this->assertFalse(\App\Console\Commands\FinishPendingUploads::thumbnailsDue());
 
         $this->assertSame(0, Artisan::call('upload18:finish-pending', ['--thumbnails' => true]));
-
-        if (function_exists('imagecreatetruecolor')) {
-            $this->assertGreaterThan(0, $video->thumbnails()->where('status', ThumbnailStatus::GENERATED)->count());
-        }
-
-        $this->assertFalse((bool) Upload18Claim::query()->where('did', '9005')->value('needs_thumbnails'));
-        $this->assertFalse(\App\Console\Commands\FinishPendingUploads::thumbnailsDue());
+        $this->assertSame(0, $video->thumbnails()->where('status', ThumbnailStatus::GENERATED)->count());
 
         $this->actingAs($member)->get(route('user.videos.index'))->assertOk()->assertDontSee('Processing on Upload18');
     }
@@ -283,9 +293,9 @@ class Upload18PendingDraftTest extends TestCase
         $this->assertSame(1, $claim->attempts);
         $this->assertTrue($claim->next_check_at->isFuture());
 
-        $calls = $this->listCalls;
+        $calls = $this->statusCalls;
         Artisan::call('upload18:finish-pending', ['--seconds' => 30]);
-        $this->assertSame($calls, $this->listCalls, 'a draft that is not due is not asked about');
+        $this->assertSame($calls, $this->statusCalls, 'a draft that is not due is not asked about');
         $this->assertFalse(\App\Console\Commands\FinishPendingUploads::due());
     }
 
@@ -352,7 +362,7 @@ class Upload18PendingDraftTest extends TestCase
         $this->actingAs($member)->get(route('user.videos.index'))->assertOk()->assertSee('Failed');
     }
 
-    public function test_one_listing_serves_every_pending_draft(): void
+    public function test_the_scheduler_checks_each_due_draft_by_its_did(): void
     {
         $first = User::factory()->create();
         $second = User::factory()->create();
@@ -365,10 +375,11 @@ class Upload18PendingDraftTest extends TestCase
         }
 
         $this->travel(2)->minutes();
-        $calls = $this->listCalls;
+        $calls = $this->statusCalls;
         Artisan::call('upload18:finish-pending', ['--seconds' => 30]);
 
-        $this->assertSame($calls + 1, $this->listCalls, 'one Upload18 list call for all three drafts');
+        // Each due draft is looked up on its own by its did (GET /uploadstatus?did=), not a single list scan.
+        $this->assertSame($calls + 3, $this->statusCalls, 'one Upload18 status call per due draft');
         $this->assertSame(3, Upload18Claim::query()->where('attempts', 1)->count());
     }
 
@@ -457,10 +468,12 @@ class Upload18PendingDraftTest extends TestCase
         $this->assertSame(0, Video::query()->count());
         $this->assertSame(0, Upload18Claim::query()->count());
 
-        // A page opened before 1.2.3 (no announce): the finish refuses it too.
+        // A page opened before 1.2.3 (no announce): the finish refuses a mismatched file too. The status check carries no
+        // byte count, so the finish tells files apart by the length Upload18 reports (and the vid): the file is 60 s, the
+        // item Upload18 hands back is 12 s.
         $this->actingAs($member)->getJson(route('videos.upload18.status', ['did' => '9301', 'vid' => 'vidCCC301']))->assertOk();
         $this->actingAs($member)
-            ->postJson(route('videos.upload18.complete'), $this->completePayload('9301', 'vidCCC301', 'same-name.mp4', 3812493))
+            ->postJson(route('videos.upload18.complete'), $this->completePayload('9301', 'vidCCC301', 'same-name.mp4', 3812493, 60.0))
             ->assertStatus(409)
             ->assertJsonPath('code', 'mismatch');
 
@@ -472,17 +485,19 @@ class Upload18PendingDraftTest extends TestCase
         $member = User::factory()->create();
         $this->list('9302', 'vidCCC302', zt: '2', size: 2048, duration: '00:10');
 
+        // The browser reports Upload18's "duplicate" answer (it handed back an older video instead of a new one).
         $this->actingAs($member)
             ->postJson(route('videos.upload18.pending'), $this->file('9302', 'vidCCC302', 'again.mp4', 2048) + ['duplicate' => 1])
             ->assertStatus(409)
             ->assertJsonPath('code', 'duplicate');
         $this->assertSame(0, Video::query()->count());
 
-        // The listed item itself says duplicate = 1.
+        // Upload18's own listing marks the item a duplicate: the announce's check against /myvideo refuses it too, even
+        // without the browser's flag.
         $this->listed['9302']['duplicate'] = 1;
-        $this->actingAs($member)->getJson(route('videos.upload18.status', ['did' => '9302', 'vid' => 'vidCCC302']))->assertOk();
-        $this->actingAs($member)
-            ->postJson(route('videos.upload18.complete'), $this->completePayload('9302', 'vidCCC302', 'again.mp4', 2048))
+        $other = User::factory()->create();
+        $this->actingAs($other)
+            ->postJson(route('videos.upload18.pending'), $this->file('9302', 'vidCCC302', 'again2.mp4', 2048))
             ->assertStatus(409)
             ->assertJsonPath('code', 'duplicate');
         $this->assertSame(0, Video::query()->count());
@@ -511,13 +526,14 @@ class Upload18PendingDraftTest extends TestCase
     {
         $member = User::factory()->create();
 
-        // Announced before Upload18 listed it (not checked yet), with 1,111 bytes; Upload18 then lists 2,222 bytes.
+        // Announced before Upload18 listed it (not checked yet), with the browser's vid; Upload18 then lists a different
+        // video under that did. The status check carries no byte count, so a wrong file is told apart by its vid.
         $videoId = $this->actingAs($member)
             ->postJson(route('videos.upload18.pending'), $this->file('9304', 'vidCCC304', 'mine.mp4', 1111))
             ->assertCreated()
             ->json('video_id');
 
-        $this->list('9304', 'vidCCC304', zt: '2', size: 2222, duration: '00:20');
+        $this->list('9304', 'vidOTHER304', zt: '2', size: 2222, duration: '00:20');
         $this->travel(2)->minutes();
         Artisan::call('upload18:finish-pending', ['--seconds' => 30]);
 
@@ -779,8 +795,8 @@ class Upload18PendingDraftTest extends TestCase
         $this->assertSame($uploader->id, Upload18Claim::query()->where('did', '7403')->value('user_id'));
     }
 
-    /** "Retry finishing" and the draft's page find an upload that left the newest 150 listed videos (GET /getvideodetail). */
-    public function test_retry_finishing_and_the_draft_page_find_an_upload_that_left_the_newest_list(): void
+    /** "Retry finishing" and the draft's page find an upload by its did (GET /uploadstatus?did=), wherever it sits in the account's listing. */
+    public function test_retry_finishing_and_the_draft_page_find_an_upload_by_its_did(): void
     {
         $member = User::factory()->create();
 
@@ -790,9 +806,8 @@ class Upload18PendingDraftTest extends TestCase
                 ->postJson(route('videos.upload18.pending'), $this->file($did, 'vid'.$did, 'busy'.$did.'.mp4', 2048))
                 ->assertCreated();
 
-            // The shared account got busy: Upload18 knows the upload only by its vid now.
-            unset($this->listed[$did]);
-            $this->detail['vid'.$did] = ['id' => (int) $did, 'vid' => 'vid'.$did, 'zt' => 2, 'size_bytes' => 2048, 'duration_seconds' => 20.0, 'duration' => '00:20'];
+            // Upload18 finishes; the status answers for the did directly now, whatever the account's listing shows.
+            $this->list($did, 'vid'.$did, zt: '2', size: 2048, duration: '00:20', seconds: 20.0);
         }
 
         $this->actingAs($member)
@@ -810,15 +825,13 @@ class Upload18PendingDraftTest extends TestCase
         $this->assertSame('vid7502', $draft->fresh()->embed_code);
     }
 
-    /** The detail of a video is used only when it names the claimed did: a public embed code of another upload is never attached. */
-    public function test_a_video_detail_of_another_upload_is_never_attached(): void
+    /** A did Upload18 does not know (announced under someone else's public embed code) is never attached: it stays pending. */
+    public function test_a_did_upload18_does_not_know_is_never_attached(): void
     {
         $member = User::factory()->create();
 
-        // Announced with the embed code of someone else's public video (any watch page shows it) and a did nobody lists.
-        $this->detail['vidPUBLIC'] = ['id' => 5555, 'vid' => 'vidPUBLIC', 'zt' => 2, 'size_bytes' => 1000, 'duration_seconds' => 9.0];
-        $this->detail['vidNOID'] = ['vid' => 'vidNOID', 'zt' => 2, 'size_bytes' => 1000, 'duration_seconds' => 9.0];
-
+        // Announced with the embed code of someone else's public video (any watch page shows it) and dids Upload18 does
+        // not list for this account.
         $first = $this->actingAs($member)
             ->postJson(route('videos.upload18.pending'), $this->file('7601', 'vidPUBLIC', 'a.mp4', 1000))
             ->assertCreated()->json('video_id');
@@ -826,9 +839,9 @@ class Upload18PendingDraftTest extends TestCase
             ->postJson(route('videos.upload18.pending'), $this->file('7602', 'vidNOID', 'b.mp4', 1000))
             ->assertCreated()->json('video_id');
 
+        // The scheduler looks each did up directly; Upload18 does not have them (404), so neither is attached.
         $this->travel(2)->minutes();
         Artisan::call('upload18:finish-pending', ['--seconds' => 30]);
-        $this->assertGreaterThan(0, $this->detailCalls);
 
         $this->actingAs($member)
             ->postJson(route('videos.upload18.complete'), $this->completePayload('7601', 'vidPUBLIC', 'a.mp4', 1000))
@@ -885,7 +898,7 @@ class Upload18PendingDraftTest extends TestCase
         $member = User::factory()->create();
 
         $videoId = $this->actingAs($member)
-            ->postJson(route('videos.upload18.pending'), $this->file('7801', 'vid7801', 'mine.mp4', 1111))
+            ->postJson(route('videos.upload18.pending'), $this->file('7801', 'vid7801', 'mine.mp4', 1111, 10.0))
             ->assertCreated()
             ->json('video_id');
 
@@ -895,8 +908,9 @@ class Upload18PendingDraftTest extends TestCase
         $page->assertSee('Manage videos');
         $page->assertSee('data-video-draft-form', false);
 
-        // Upload18 lists another file under that did.
-        $this->list('7801', 'vid7801', zt: '2', size: 2222, duration: '00:20');
+        // Upload18 lists a video of a different length under that did (the file is 10 s, the item 5 min). The status check
+        // carries no byte count, so a wrong file is told apart by its length.
+        $this->list('7801', 'vid7801', zt: '2', size: 1111, duration: '05:00', seconds: 300.0);
         $this->travel(2)->minutes();
 
         $this->actingAs($member)
@@ -910,32 +924,26 @@ class Upload18PendingDraftTest extends TestCase
     }
 
     /**
-     * The minute check of pending drafts and the server thumbnails are two scheduled tasks: ffmpeg on a long stream can
-     * take minutes, and the check of every other draft must never wait for it.
+     * The minute check of pending drafts is one scheduled task; the separate server-thumbnail pass is gone in 1.3.0
+     * (server thumbnails from the Upload18 stream are retired), so the finisher runs as a single minute task.
      */
-    public function test_the_scheduler_runs_the_minute_check_and_the_server_thumbnails_as_two_tasks(): void
+    public function test_the_scheduler_runs_the_minute_check_as_one_task(): void
     {
         $events = collect(app(\Illuminate\Contracts\Console\Kernel::class)->resolveConsoleSchedule()->events())
             ->filter(fn ($event): bool => str_contains((string) $event->command, 'upload18:finish-pending'))
             ->values();
 
-        $this->assertCount(2, $events);
+        $this->assertCount(1, $events);
 
         $check = $events->first(fn ($event): bool => str_contains((string) $event->command, '--seconds=50'));
-        $thumbnails = $events->first(fn ($event): bool => str_contains((string) $event->command, '--thumbnails'));
-
         $this->assertNotNull($check);
-        $this->assertNotNull($thumbnails);
+        $this->assertNull($events->first(fn ($event): bool => str_contains((string) $event->command, '--thumbnails')), 'the retired --thumbnails pass is gone');
 
-        foreach ([$check, $thumbnails] as $event) {
-            $this->assertSame('* * * * *', $event->expression);
-            $this->assertTrue($event->withoutOverlapping);
-            $this->assertTrue($event->runInBackground);
-        }
+        $this->assertSame('* * * * *', $check->expression);
+        $this->assertTrue($check->withoutOverlapping);
+        $this->assertTrue($check->runInBackground);
 
-        $this->assertNotSame($check->mutexName(), $thumbnails->mutexName());
-
-        // Neither starts while there is nothing to do.
+        // It does not start while there is nothing to do, and there is never thumbnail work (retired).
         $this->assertFalse(\App\Console\Commands\FinishPendingUploads::due());
         $this->assertFalse(\App\Console\Commands\FinishPendingUploads::thumbnailsDue());
     }
@@ -1000,10 +1008,10 @@ class Upload18PendingDraftTest extends TestCase
         config(['services.upload18.api_key' => '']);
         $this->assertFalse(\App\Console\Commands\FinishPendingUploads::due());
 
-        $calls = $this->listCalls;
+        $calls = $this->statusCalls;
         $this->travel(30)->hours();
         Artisan::call('upload18:finish-pending', ['--seconds' => 10]);
-        $this->assertSame($calls, $this->listCalls);
+        $this->assertSame($calls, $this->statusCalls);
         $this->assertSame(Upload18Claim::PENDING, Upload18Claim::query()->where('did', '7901')->value('state'));
 
         // The owner saves a key again: the draft is finished.

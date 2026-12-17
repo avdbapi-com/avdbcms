@@ -329,12 +329,15 @@ class AppServiceProvider extends ServiceProvider
             Config::set('site.thumbnails_count',          $uploadSettings->thumbnailCount);
             Config::set('site.thumbnail_width',           (int) ($uploads['thumbnail_width']  ?? 640));
             Config::set('site.thumbnail_height',          (int) ($uploads['thumbnail_height'] ?? 360));
-            // Upload18 API (read by VideoController::getUploadConfig)
+            // Upload18 API (read by VideoController::getUploadConfig). The address falls back through the one normalizer,
+            // so an old upload18.org/.net/.com/.cc value (or an empty one) resolves to https://upload18.to/api.
             Config::set('services.upload18.api_key',       $uploads['upload18_api_key']       ?? config('services.upload18.api_key', ''));
-            Config::set('services.upload18.api_url',       $uploads['upload18_api_url']       ?? config('services.upload18.api_url', 'https://upload18.org/api'));
+            Config::set('services.upload18.api_url',       \App\Support\Upload18\Upload18Hosts::normalizeApiUrl($uploads['upload18_api_url'] ?? config('services.upload18.api_url', \App\Support\Upload18\Upload18Hosts::API_URL)));
             Config::set('services.upload18.default_cid',   $uploads['upload18_default_cid']   ?? config('services.upload18.default_cid', '15'));
             Config::set('services.upload18.default_fid',   $uploads['upload18_default_fid']   ?? config('services.upload18.default_fid', '18'));
             Config::set('services.upload18.default_mycid', $uploads['upload18_default_mycid'] ?? config('services.upload18.default_mycid', '0'));
+            Config::set('services.upload18.folder_id',     $uploads['upload18_folder_id']     ?? config('services.upload18.folder_id', '0'));
+            Config::set('services.upload18.force_ipv4',    $uploads['upload18_force_ipv4']    ?? config('services.upload18.force_ipv4', false));
         } catch (\Throwable $e) {
             $this->settingsGroupFailed('uploads', $e);
         }

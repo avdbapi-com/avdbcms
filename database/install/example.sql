@@ -1270,7 +1270,7 @@ CREATE TABLE `settings` (
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `settings_key_unique` (`key`)
-) ENGINE=InnoDB AUTO_INCREMENT=584 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB AUTO_INCREMENT=613 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -1308,10 +1308,16 @@ INSERT INTO `settings` VALUES
 (29,'mail_from_address','noreply@example.com','email','2026-04-25 07:17:05','2026-05-05 03:55:31'),
 (30,'mail_from_name','AVDBCMS','email','2026-04-25 07:17:05','2026-05-05 03:55:31'),
 (31,'upload18_api_key','','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
-(32,'upload18_api_url','https://upload18.org/api','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
+(32,'upload18_api_url','https://upload18.to/api','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
 (33,'upload18_default_cid','15','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
 (34,'upload18_default_fid','18','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
 (35,'upload18_default_mycid','0','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
+(607,'upload18_force_ipv4','0','uploads','2026-12-17 00:00:00','2026-12-17 00:00:00'),
+(608,'upload18_play_host','','uploads','2026-12-17 00:00:00','2026-12-17 00:00:00'),
+(609,'upload18_play_host_override','','uploads','2026-12-17 00:00:00','2026-12-17 00:00:00'),
+(610,'upload18_play_hosts_seen','[]','uploads','2026-12-17 00:00:00','2026-12-17 00:00:00'),
+(611,'upload18_node_host','','uploads','2026-12-17 00:00:00','2026-12-17 00:00:00'),
+(612,'upload18_folder_id','0','uploads','2026-12-17 00:00:00','2026-12-17 00:00:00'),
 (36,'default_video_language','','uploads','2026-04-25 10:06:23','2026-05-05 06:18:06'),
 (37,'max_thumbnail_size','2048','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
 (38,'allow_custom_thumbnails','1','uploads','2026-04-25 10:06:23','2026-04-25 10:06:23'),
@@ -1333,7 +1339,7 @@ INSERT INTO `settings` VALUES
 (62,'premium_max_storage','','planlimits','2026-04-25 20:05:28','2026-04-25 20:05:28'),
 (63,'trial_period_days','30','planlimits','2026-04-25 20:05:28','2026-04-25 20:05:28'),
 (64,'trial_email_reminder','7','planlimits','2026-04-25 20:05:28','2026-04-25 20:05:28'),
-(65,'upload18_chunk_size_mb','90','uploads','2026-04-25 20:20:23','2026-04-25 20:20:23'),
+(65,'upload18_chunk_size_mb','50','uploads','2026-04-25 20:20:23','2026-04-25 20:20:23'),
 (66,'upload18_thumbnail_count','3','uploads','2026-04-25 20:20:23','2026-04-25 20:20:23'),
 (67,'stripe_enabled','1','monetization','2026-04-26 03:44:16','2026-04-26 03:44:16'),
 (68,'paypal_enabled','1','monetization','2026-04-26 03:44:16','2026-04-26 03:44:16'),

@@ -42,6 +42,9 @@ class CompleteUploadRequest extends FormRequest
             // ready): the member's kept draft then takes the vid Upload18 lists; a finish without a kept draft still
             // needs it (VideoController::completeUpload() answers "check the status first").
             'vid' => ['present', 'nullable', 'string', 'max:160', 'regex:/^[A-Za-z0-9_-]+$/'],
+            // The file-name marker of a node upload (1.3.0): lets the finish find a draft whose did was still a
+            // "pending:<marker>" placeholder when the browser called complete. Optional.
+            'marker' => ['nullable', 'string', 'regex:/^avd[a-f0-9]{16}$/'],
             'filename' => [
                 'required',
                 'string',

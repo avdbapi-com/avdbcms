@@ -705,6 +705,12 @@ class AdminController
             $names[] = 'provider';
         }
 
+        // 'upload18': does the saved Upload18 key work from this server (AVDBCMS 1.3.0: every site needs its own key with
+        // this server's IP on its whitelist). Only while members may upload: a site that takes no uploads needs no key.
+        if (config('site.allow_uploads', true)) {
+            $names[] = 'upload18';
+        }
+
         return collect($names)->mapWithKeys(fn (string $probe): array => [$probe => StatusProbeController::peek($probe)])
             // A view-only demo account is not offered a closed page (ViewOnlyDemo::hides()): a check that sends there is left out.
             ->reject(fn (?array $answer): bool => \App\Http\Middleware\ViewOnlyDemo::hidesUrl(is_array($answer['action'] ?? null) ? (string) ($answer['action']['url'] ?? '') : null))

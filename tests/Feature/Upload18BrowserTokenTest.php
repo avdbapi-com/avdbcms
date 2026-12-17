@@ -8,13 +8,16 @@ use App\Support\Upload18\KeyInfo;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Log;
 use Tests\TestCase;
 
 /**
- * Upload18 API V2.1 keys and tokens (1.2.3): the browser gets a short-lived upload token, never the site's key;
- * without a token it may get the key only when /keyinfo says it is a restricted Upload + Read key; every server call sends
- * the key in the Authorization: Bearer header; the Upload18 card warns about a key that is too powerful or too weak.
+ * Upload18 API v2.2 keys and the member upload config (AVDBCMS 1.3.0). The browser never gets the site's key or an upload
+ * token any more: a visitor's IP is never on the key's whitelist, so a token would be unusable from a browser. Instead the
+ * server mints a signed storage-node upload URL per upload (POST /directupload, not IP-bound, CORS *) and hands only that
+ * URL to the browser (CONTRACT_130 §2). Every server call to Upload18 still sends the key in the Authorization: Bearer
+ * header only. The Upload18 connection card warns the owner about a key that is too powerful or too weak
+ * (KeyInfo / Upload18DiagnosticsController).
  */
 class Upload18BrowserTokenTest extends TestCase
 {
@@ -24,9 +27,10 @@ class Upload18BrowserTokenTest extends TestCase
 
     private const API = 'https://upload18.test/api';
 
-    private const TOKEN = 'u18t_eyJ2IjoxLCJ1IjoiZXhhbXBsZSJ9.c2lnbmF0dXJl';
+    /** The signed storage-node URL the server mints for the browser; its own "key" query is the node session, not the API key. */
+    private const NODE = 'https://node7.upload18.test/upload?key=signed-node-session';
 
-    /** What the fake Upload18 answers: uploadtoken => [status, json], keyinfo => [status, json] */
+    /** What the fake Upload18 answers: directupload => [status, json], keyinfo => [status, json] */
     private array $answers = [];
 
     protected function setUp(): void
@@ -44,209 +48,187 @@ class Upload18BrowserTokenTest extends TestCase
         ]);
 
         $this->answers = [
-            'uploadtoken' => [200, ['status' => 'success', 'upload_token' => self::TOKEN, 'token_type' => 'upload', 'expires_in' => 21600, 'upload_url' => 'https://upload18.test/api/upload', 'limits' => ['cid' => 15]]],
+            'directupload' => [200, ['status' => 'success', 'data' => ['upload_url' => self::NODE, 'expires_at' => null]]],
             'keyinfo' => [200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['upload', 'read']]]],
         ];
 
         Http::preventStrayRequests();
         Http::fake(function (HttpRequest $request) {
-            foreach (['uploadtoken', 'keyinfo'] as $endpoint) {
-                if (str_ends_with(parse_url($request->url(), PHP_URL_PATH) ?? '', '/'.$endpoint)) {
+            $path = (string) (parse_url($request->url(), PHP_URL_PATH) ?? '');
+
+            foreach (['directupload', 'keyinfo'] as $endpoint) {
+                if (str_ends_with($path, '/'.$endpoint)) {
                     [$status, $json] = $this->answers[$endpoint];
 
                     return $json === null ? Http::response('', $status) : Http::response($json, $status);
                 }
             }
 
+            if (str_contains($request->url(), '/uploadstatus')) {
+                return Http::response(['status' => 'success', 'id' => 7, 'vid' => 'abc', 'zt' => '2']);
+            }
+
             if (str_contains($request->url(), '/myvideo')) {
                 return Http::response(['status' => 'success', 'data' => [['id' => 7, 'vid' => 'abc', 'zt' => '2', 'size_bytes' => 10]], 'total_page' => 1]);
             }
 
+            // getvideodetail / updatevideo / deletevideo and anything else on the API.
             return Http::response(['status' => 'success', 'data' => ['id' => 7, 'vid' => 'abc', 'zt' => '2']]);
         });
     }
 
-    public function test_the_browser_gets_a_short_lived_upload_token_never_the_key(): void
+    public function test_the_browser_gets_a_signed_storage_node_url_never_the_key(): void
     {
         $response = $this->actingAs(User::factory()->create())
             ->getJson(route('videos.upload18.config'))
             ->assertOk()
-            ->assertJsonPath('upload_mode', 'direct')
-            ->assertJsonPath('apikey', self::TOKEN)
-            ->assertJsonPath('upload_url', 'https://upload18.test/api/upload')
-            ->assertJsonPath('pending_url', route('videos.upload18.pending', [], false));
+            ->assertJsonPath('upload_mode', 'node')
+            ->assertJsonPath('upload_url', self::NODE)
+            ->assertJsonPath('direct_only', true)
+            ->assertJsonPath('allow_server_fallback', false)
+            ->assertJsonPath('server_chunk_url', null)
+            ->assertJsonPath('pending_url', route('videos.upload18.pending', [], false))
+            ->assertJsonMissingPath('apikey');
 
+        // The site's key never reaches the browser (the node URL's own signed "key" query is the node session, not the key).
         $this->assertStringNotContainsString(self::KEY, $response->getContent());
 
+        // The mint is a POST /directupload that carries the key in the Authorization header only, never in the URL or body.
         Http::assertSent(function (HttpRequest $request): bool {
-            if (! str_ends_with($request->url(), '/uploadtoken')) {
+            if (! str_ends_with((string) parse_url($request->url(), PHP_URL_PATH), '/directupload')) {
                 return false;
             }
 
-            parse_str($request->body(), $fields);
-
             return $request->method() === 'POST'
                 && $request->hasHeader('Authorization', 'Bearer '.self::KEY)
-                && ($fields['expires_in'] ?? null) === '21600'
-                && ($fields['cid'] ?? null) === '15'
-                && ($fields['fid'] ?? null) === '18'
-                && ! array_key_exists('mycid', $fields) // 0 = no folder: nothing to lock
-                && ! str_contains($request->body(), self::KEY)
-                && ! str_contains($request->url(), self::KEY);
+                && ! str_contains($request->url(), self::KEY)
+                && ! str_contains((string) $request->body(), self::KEY);
         });
-        Http::assertNotSent(fn (HttpRequest $request): bool => str_ends_with($request->url(), '/keyinfo'));
+        Http::assertNotSent(fn (HttpRequest $request): bool => str_contains($request->url(), self::KEY)
+            || str_contains((string) $request->body(), self::KEY));
     }
 
-    public function test_the_token_is_locked_to_the_sites_folder_when_one_is_set(): void
+    public function test_the_config_folder_is_sent_to_the_node_mint_when_one_is_set(): void
     {
         config(['services.upload18.default_mycid' => '139']);
 
         $this->actingAs(User::factory()->create())->getJson(route('videos.upload18.config'))->assertOk();
 
         Http::assertSent(function (HttpRequest $request): bool {
-            parse_str($request->body(), $fields);
+            if (! str_ends_with((string) parse_url($request->url(), PHP_URL_PATH), '/directupload')) {
+                return false;
+            }
 
-            return str_ends_with($request->url(), '/uploadtoken') && ($fields['mycid'] ?? null) === '139';
+            $body = json_decode((string) $request->body(), true);
+
+            return is_array($body) && (int) ($body['mycid'] ?? 0) === 139;
         });
     }
 
-    public function test_without_a_token_a_restricted_upload_and_read_key_may_go_to_the_browser(): void
+    public function test_the_config_mint_is_limited_to_thirty_an_hour_per_member(): void
     {
-        $this->answers['uploadtoken'] = [500, ['status' => 'error', 'msg' => 'temporarily unavailable']];
-
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('apikey', self::KEY)
-            ->assertJsonPath('upload_url', self::API.'/upload');
-
-        // An upload-only key is safe too.
-        $this->answers['keyinfo'] = [200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['upload']]]];
-        config(['services.upload18.api_key' => self::KEY.'2']);
-
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('apikey', self::KEY.'2');
-    }
-
-    public function test_without_a_token_a_master_key_never_goes_to_the_browser(): void
-    {
-        $this->answers['uploadtoken'] = [503, null];
-        $this->answers['keyinfo'] = [200, ['status' => 'success', 'data' => ['type' => 'master', 'scopes' => ['upload', 'read', 'edit', 'delete']]]];
-
-        $response = $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertStatus(503)
-            ->assertJsonPath('error', 'Upload18 could not start the upload. Try again in a minute.')
-            ->assertJsonMissingPath('apikey');
-
-        $this->assertStringNotContainsString(self::KEY, $response->getContent());
-    }
-
-    public function test_without_a_token_a_key_that_can_edit_or_delete_never_goes_to_the_browser(): void
-    {
-        $this->answers['uploadtoken'] = [403, ['status' => 'error', 'error_code' => 'insufficient_scope']];
-
-        foreach ([['upload', 'read', 'delete'], ['upload', 'read', 'edit'], ['upload', 'read', 'admin']] as $i => $scopes) {
-            $this->answers['keyinfo'] = [200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => $scopes]]];
-            config(['services.upload18.api_key' => self::KEY.$i]);
-
-            $response = $this->actingAs(User::factory()->create())
-                ->getJson(route('videos.upload18.config'))
-                ->assertStatus(503)
-                ->assertJsonMissingPath('apikey');
-
-            $this->assertStringNotContainsString(self::KEY, $response->getContent());
-        }
-    }
-
-    public function test_without_a_token_and_without_keyinfo_nothing_goes_to_the_browser(): void
-    {
-        $this->answers['uploadtoken'] = [200, ['status' => 'success', 'upload_token' => '']];
-        $this->answers['keyinfo'] = [500, null];
-
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertStatus(503)
-            ->assertJsonMissingPath('apikey');
-    }
-
-    public function test_keyinfo_is_asked_about_once_a_day_per_key(): void
-    {
-        $this->answers['uploadtoken'] = [500, null];
+        // ADDENDUM A2: 30 node mints an hour per member (RateLimiter key upload18-config:<id>), on top of auth/quota. Raise
+        // the shared per-minute upload limit here so only the config's own hourly limit decides when it refuses.
+        config(['site.upload_rate_limit' => 1000]);
         $member = User::factory()->create();
 
-        $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk();
-        $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk();
-        $this->assertSame(1, $this->sent('/keyinfo'));
+        for ($i = 0; $i < 30; $i++) {
+            $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk();
+        }
 
-        $this->travel(25)->hours();
-        $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk();
-        $this->assertSame(2, $this->sent('/keyinfo'));
+        $this->actingAs($member)
+            ->getJson(route('videos.upload18.config'))
+            ->assertStatus(429)
+            ->assertJsonPath('code', 'rate_limited');
 
-        // Another key is asked about at once.
-        config(['services.upload18.api_key' => self::KEY.'X']);
-        $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk();
-        $this->assertSame(3, $this->sent('/keyinfo'));
+        // Another member still has their own allowance.
+        $this->actingAs(User::factory()->create())->getJson(route('videos.upload18.config'))->assertOk();
+    }
+
+    public function test_when_upload18_will_not_mint_the_member_gets_a_safe_error_and_no_key(): void
+    {
+        // A key problem (the owner must fix the key/whitelist): a member-safe 503, never the key or Upload18's own detail.
+        $this->answers['directupload'] = [403, ['status' => 'error', 'error_code' => 'ip_not_allowed', 'client_ip' => '203.0.113.9']];
+
+        $keyProblem = $this->actingAs(User::factory()->create())
+            ->getJson(route('videos.upload18.config'))
+            ->assertStatus(503)
+            ->assertJsonPath('code', 'upload18_key')
+            ->assertJsonMissingPath('apikey');
+
+        $this->assertStringNotContainsString(self::KEY, $keyProblem->getContent());
+        $this->assertStringNotContainsString('203.0.113.9', $keyProblem->getContent());
+
+        // A passing problem (busy/5xx): a member-safe "busy" error with the retry hint.
+        $this->answers['directupload'] = [503, ['status' => 'error', 'error_code' => 'upload_server_unavailable']];
+
+        $busy = $this->actingAs(User::factory()->create())
+            ->getJson(route('videos.upload18.config'))
+            ->assertStatus(503)
+            ->assertJsonPath('code', 'upload18_busy')
+            ->assertJsonMissingPath('apikey');
+
+        $this->assertStringNotContainsString(self::KEY, $busy->getContent());
+    }
+
+    public function test_the_node_mint_is_logged_with_the_host_only_never_the_url_or_key(): void
+    {
+        Log::spy();
+
+        $this->actingAs(User::factory()->create())->getJson(route('videos.upload18.config'))->assertOk();
+
+        // ADDENDUM A2: the owner can follow every mint, but the log keeps only the node host and the expiry, never the
+        // signed URL (its "key" query is a credential) or the API key.
+        Log::shouldHaveReceived('info')->withArgs(function (string $message, array $context = []): bool {
+            if (! str_contains($message, 'node upload URL minted')) {
+                return false;
+            }
+
+            $dump = $message.' '.json_encode($context);
+
+            return ($context['node_host'] ?? null) === 'node7.upload18.test'
+                && ! str_contains($dump, self::KEY)
+                && ! str_contains($dump, 'signed-node-session')
+                && ! str_contains($dump, self::NODE);
+        })->once();
     }
 
     public function test_every_server_call_sends_the_key_as_a_bearer_header_only(): void
     {
-        Storage::fake('local');
-        $file = storage_path('framework/testing/upload18-bearer-test.mp4');
-        @mkdir(dirname($file), 0775, true);
-        file_put_contents($file, str_repeat("\0", 64));
-
-        try {
-            $service = app(Upload18Service::class);
-            $service->listVideos(1, 10);
-            $service->listVideosStrict(1, 10);
-            $service->findVideoByDid('7', 10, 1);
-            $service->findItems(['7'], 10, 1);
-            $service->statusForDid('7');
-            $service->getVideoDetail('abc');
-            $service->itemByVid('abc', '7');
-            $service->updateVideo('abc', ['name' => 'Renamed', 'apikey' => 'never-sent']);
-            $service->deleteVideo('abc');
-            $service->upload($file, 'Bearer test');
-            $service->mintUploadToken(['cid' => 15], 600);
-            $service->keyInfo();
-        } finally {
-            @unlink($file);
-        }
+        $service = app(Upload18Service::class);
+        $service->listVideos(1, 10);
+        $service->listVideosStrict(1, 10);
+        $service->findVideoByDid('7', 10, 1);
+        $service->findItems(['7'], 10, 1);
+        $service->statusForDid('7');
+        $service->getVideoDetail('abc');
+        $service->itemByVid('abc', '7');
+        $service->updateVideo('abc', ['name' => 'Renamed', 'apikey' => 'never-sent']);
+        $service->deleteVideo('abc');
+        $service->directUpload();
+        $service->keyInfo();
 
         $recorded = Http::recorded();
-        $this->assertGreaterThanOrEqual(12, $recorded->count());
+        $this->assertGreaterThanOrEqual(10, $recorded->count());
 
         foreach ($recorded as [$request]) {
             /** @var HttpRequest $request */
             $this->assertTrue($request->hasHeader('Authorization', 'Bearer '.self::KEY), 'Bearer header on '.$request->url());
             $this->assertStringNotContainsString('apikey', $request->url());
             $this->assertStringNotContainsString(self::KEY, $request->url());
-
-            if ($request->isMultipart()) {
-                // The file upload: its parts are the category, folder, server and the video, never a key.
-                $parts = array_column($request->data(), 'name');
-                sort($parts);
-                $this->assertSame(['cid', 'fid', 'mycid', 'video'], $parts);
-
-                continue;
-            }
-
-            $this->assertStringNotContainsString('apikey', $request->body());
-            $this->assertStringNotContainsString(self::KEY, $request->body());
+            $this->assertStringNotContainsString('apikey', (string) $request->body());
+            $this->assertStringNotContainsString(self::KEY, (string) $request->body());
         }
     }
 
     public function test_the_upload18_card_warns_about_a_key_that_is_too_powerful_or_too_weak(): void
     {
         $cases = [
-            'master' => [[200, ['status' => 'success', 'data' => ['type' => 'master', 'scopes' => ['upload', 'read', 'edit', 'delete']]]], 'This is your Upload18 master key.'],
+            'master' => [[200, ['status' => 'success', 'data' => ['type' => 'master', 'scopes' => ['upload', 'read', 'edit', 'delete']]]], 'This is your Upload18 master key, which Upload18 no longer accepts'],
             'delete' => [[200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['upload', 'read', 'delete']]]], 'This key can also edit or delete your Upload18 videos.'],
             'no-read' => [[200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['upload']]]], 'This key cannot read your video list'],
             'no-upload' => [[200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['read']]]], 'This key cannot upload videos.'],
-            'refused' => [[401, ['status' => 'error', 'error_code' => 'invalid_api_key']], 'Upload18 does not accept this key.'],
+            'refused' => [[401, ['status' => 'error', 'error_code' => 'invalid_api_key']], 'Upload18 does not accept this key'],
             'token' => [[200, ['status' => 'success', 'data' => ['type' => 'upload_token', 'scopes' => ['upload']]]], 'This is a short-lived upload token, not a key.'],
         ];
 
@@ -274,16 +256,17 @@ class Upload18BrowserTokenTest extends TestCase
         $this->assertStringNotContainsString('Check your Upload18 key', $html);
         $this->assertStringNotContainsString('Key checked', $html);
 
-        // No key saved: nothing to check, nothing asked.
+        // No key saved: the card says to add one (the key field is below it) and asks Upload18 nothing.
         config(['services.upload18.api_key' => '']);
         $calls = Http::recorded()->count();
-        $this->assertSame('', trim(view('admin.settings.extras.card-settings-videos-upload18')->render()));
+        $html = view('admin.settings.extras.card-settings-videos-upload18')->render();
+        $this->assertStringContainsString('Add your Upload18 key', $html);
         $this->assertSame($calls, Http::recorded()->count());
     }
 
     /**
-     * The settings page never waits for Upload18 once the key was checked: the card shows the last answer and asks again
-     * after the page was sent. Only a key never checked before (the owner just saved it) is asked while the page is made.
+     * The card never waits for Upload18 once a key was checked: it shows the last answer and asks again after the page was
+     * sent. Only a key never checked before (the owner just saved it) is asked while the page is made.
      */
     public function test_the_upload18_card_never_waits_for_upload18_once_the_key_was_checked(): void
     {
@@ -308,57 +291,36 @@ class Upload18BrowserTokenTest extends TestCase
         // ... and Upload18 is asked once the page was sent; the next page shows the new answer.
         $this->app->terminate();
         $this->assertSame(2, $this->sent('/keyinfo'));
-        $this->assertStringContainsString('This is your Upload18 master key.', $card());
+        $this->assertStringContainsString('This is your Upload18 master key, which Upload18 no longer accepts', $card());
+        $this->app->terminate();
+        $this->assertSame(2, $this->sent('/keyinfo'));
+    }
+
+    public function test_the_card_asks_keyinfo_about_once_a_day_per_key(): void
+    {
+        $card = fn (): string => view('admin.settings.extras.card-settings-videos-upload18')->render();
+
+        $card();
+        $card();
+        $this->assertSame(1, $this->sent('/keyinfo'));
+
+        $this->travel(25)->hours();
+        $card();
         $this->app->terminate();
         $this->assertSame(2, $this->sent('/keyinfo'));
 
-        // A members' upload start never uses an answer older than a day (it decides whether the key may go to a browser).
-        $this->answers['uploadtoken'] = [500, null];
-        $this->travel(25)->hours();
-        $this->answers['keyinfo'] = [200, ['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['upload', 'read']]]];
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('apikey', self::KEY.'-card');
+        // Another key is asked about at once.
+        config(['services.upload18.api_key' => self::KEY.'X']);
+        $card();
         $this->assertSame(3, $this->sent('/keyinfo'));
-    }
-
-    /** The token travels with every piece of the file: its upload address is https (http only for an http test API). */
-    public function test_an_upload_address_that_is_not_https_never_reaches_the_browser(): void
-    {
-        $this->answers['uploadtoken'][1]['upload_url'] = 'http://upload18.test/api/upload';
-
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('apikey', self::TOKEN)
-            ->assertJsonPath('upload_url', self::API.'/upload');
-
-        $this->answers['uploadtoken'][1]['upload_url'] = 'javascript:alert(1)';
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('upload_url', self::API.'/upload');
-
-        $this->answers['uploadtoken'][1]['upload_url'] = 'https://s2.upload18.test/api/upload';
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('upload_url', 'https://s2.upload18.test/api/upload');
-
-        // A site whose own Upload18 address is http (a local test server) may use an http upload address.
-        config(['services.upload18.api_url' => 'http://127.0.0.1:8189/api']);
-        $this->answers['uploadtoken'][1]['upload_url'] = 'http://127.0.0.1:8189/api/upload';
-        $this->actingAs(User::factory()->create())
-            ->getJson(route('videos.upload18.config'))
-            ->assertOk()
-            ->assertJsonPath('upload_url', 'http://127.0.0.1:8189/api/upload');
     }
 
     public function test_keyinfo_answers_are_read_safely(): void
     {
+        // No key ever reaches a browser now (1.3.0): allowsBrowserFallback() is always false; isRecommended()/problems()
+        // are what the connection card reads instead.
         $restricted = KeyInfo::fromAnswer(['status' => 'success', 'data' => ['type' => 'restricted', 'scopes' => ['upload', 'read']]]);
-        $this->assertTrue($restricted->allowsBrowserFallback());
+        $this->assertFalse($restricted->allowsBrowserFallback());
         $this->assertSame([], $restricted->problems());
         $this->assertTrue($restricted->isRecommended());
 
@@ -367,7 +329,8 @@ class Upload18BrowserTokenTest extends TestCase
         $this->assertSame(['edit_delete'], $text->problems());
 
         $map = KeyInfo::fromAnswer(['data' => ['type' => 'Restricted', 'scopes' => ['upload' => true, 'read' => '1', 'edit' => false]]]);
-        $this->assertTrue($map->allowsBrowserFallback());
+        $this->assertFalse($map->allowsBrowserFallback());
+        $this->assertTrue($map->isRecommended());
 
         $star = KeyInfo::fromAnswer(['data' => ['scopes' => ['*']]]);
         $this->assertTrue($star->isMaster());
@@ -383,6 +346,6 @@ class Upload18BrowserTokenTest extends TestCase
 
     private function sent(string $endpoint): int
     {
-        return Http::recorded(fn (HttpRequest $request): bool => str_ends_with($request->url(), $endpoint))->count();
+        return Http::recorded(fn (HttpRequest $request): bool => str_ends_with((string) parse_url($request->url(), PHP_URL_PATH), $endpoint))->count();
     }
 }

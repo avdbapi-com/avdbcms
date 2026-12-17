@@ -12,9 +12,12 @@ use Tests\TestCase;
 
 /**
  * Round 1 judge, installer items:
- *  - R1-013: "Run migrations and seeders" stored no Upload18 key (uploads stopped at once); the site now gets the key
- *    the package ships, read from its install data like the SQL backup mode imports it. Only that mode: an imported
- *    backup keeps its own key, also one its owner left empty (reviewer finding R1FX-REV-2).
+ *  - R1-013: "Run migrations and seeders" asks App\Support\Upload18\BundledKey::shippedKey() for the key the package
+ *    ships and stores it when the seeders' row is empty. AVDBCMS 1.3.0 ships NO key (shippedKey() is null: Upload18 binds
+ *    every key to an IP whitelist, so a shared key cannot work), so the step stores nothing and the owner adds their own;
+ *    the mechanism that applies a shipped key, when one exists, still runs only in this mode (a test injects one through
+ *    the protected shippedUpload18Key() seam). Only this mode applies it: an imported backup keeps its own key, also one
+ *    its owner left empty (reviewer finding R1FX-REV-2).
  *  - R1-014: that mode showed AVDBAPI's Telegram group as the site's own channel; it now starts empty, as the bundled
  *    SQL backup does.
  *  - R1-015: "From email" was prefilled with noreply@example.com of .env.example, so the administrator's e-mail never
@@ -28,8 +31,6 @@ class InstallerRoundOneTest extends TestCase
     private const SHIPPED_TEST_KEY = 'R1fxShippedTestKey0123456789abcdef';
 
     private array $environment = [];
-
-    private ?string $sqlFile = null;
 
     protected function setUp(): void
     {
@@ -47,10 +48,6 @@ class InstallerRoundOneTest extends TestCase
             $env === null ? $this->forget($key, '_ENV') : $_ENV[$key] = $env;
             $server === null ? $this->forget($key, '_SERVER') : $_SERVER[$key] = $server;
             putenv($process === false ? $key : $key.'='.$process);
-        }
-        BundledKey::$exampleSqlPath = null;
-        if ($this->sqlFile !== null) {
-            @unlink($this->sqlFile);
         }
 
         parent::tearDown();
@@ -98,12 +95,24 @@ class InstallerRoundOneTest extends TestCase
 
     // R1-013
 
-    public function test_migrations_mode_gets_the_key_the_package_ships(): void
+    public function test_1_3_0_ships_no_key_so_migrations_mode_stores_none(): void
     {
-        $this->shippedKeyInInstallData(self::SHIPPED_TEST_KEY);
         DB::table('settings')->where('key', 'upload18_api_key')->delete();
 
+        // 1.3.0 bundles no key, so the step stores nothing and the owner adds their own restricted key.
+        $this->assertNull(BundledKey::shippedKey());
         $this->migrationsModeSettings();
+
+        $this->assertNull($this->storedKey());
+    }
+
+    public function test_migrations_mode_applies_the_shipped_key_when_the_package_has_one(): void
+    {
+        // The mechanism still runs: if a future package shipped a key (shippedUpload18Key()), the empty seeders' row gets
+        // it. Injected through the protected seam the installer reads, since BundledKey::shippedKey() is always null now.
+        DB::table('settings')->where('key', 'upload18_api_key')->delete();
+
+        $this->migrationsModeSettings(self::SHIPPED_TEST_KEY);
 
         $this->assertSame(self::SHIPPED_TEST_KEY, $this->storedKey());
         $this->assertSame('uploads', Setting::query()->where('key', 'upload18_api_key')->value('group'));
@@ -111,31 +120,28 @@ class InstallerRoundOneTest extends TestCase
 
     public function test_in_migrations_mode_the_seeders_empty_row_gets_it_too_but_a_stored_or_env_key_wins(): void
     {
-        $this->shippedKeyInInstallData(self::SHIPPED_TEST_KEY);
-
         // The database was empty before the migrations: an empty row is the seeders', nobody's choice.
         Setting::set('upload18_api_key', '', 'uploads');
-        $this->migrationsModeSettings();
+        $this->migrationsModeSettings(self::SHIPPED_TEST_KEY);
         $this->assertSame(self::SHIPPED_TEST_KEY, $this->storedKey());
 
         // A key already stored stays.
         Setting::set('upload18_api_key', 'OwnersRestrictedKey0123456789', 'uploads');
-        $this->migrationsModeSettings();
+        $this->migrationsModeSettings(self::SHIPPED_TEST_KEY);
         $this->assertSame('OwnersRestrictedKey0123456789', $this->storedKey());
 
         // A key in the installer's environment (UPLOAD18_API_KEY) is used, as before.
         DB::table('settings')->where('key', 'upload18_api_key')->delete();
         $this->env('UPLOAD18_API_KEY', 'EnvironmentKey0123456789abcdef');
-        $this->migrationsModeSettings();
+        $this->migrationsModeSettings(self::SHIPPED_TEST_KEY);
         $this->assertSame('EnvironmentKey0123456789abcdef', $this->storedKey());
     }
 
     public function test_an_imported_backup_keeps_its_upload18_key_also_one_its_owner_left_empty(): void
     {
-        // "Import SQL backup" (the bundled example.sql or an owner's own backup) writes only the core settings: the
-        // installer never puts the shared key into a backup whose key was cleared on purpose (reviewer R1FX-REV-2).
-        $this->shippedKeyInInstallData(self::SHIPPED_TEST_KEY);
-
+        // "Import SQL backup" (the bundled example.sql or an owner's own backup) writes only the core settings: it never
+        // runs applyShippedUpload18Key(), so even a package that shipped a key would not put it into a backup whose key
+        // was cleared on purpose (reviewer R1FX-REV-2).
         Setting::set('upload18_api_key', '', 'uploads');
         $this->writeCoreSettings();
         $this->assertSame('', $this->storedKey(), 'a key left empty stays empty');
@@ -170,18 +176,16 @@ class InstallerRoundOneTest extends TestCase
         $this->assertStringNotContainsString('shippedUpload18Key', implode("\n", $lines), 'both modes\' core settings never read the shipped key');
     }
 
-    public function test_without_a_usable_shipped_key_nothing_is_stored(): void
+    public function test_without_a_shipped_key_nothing_is_stored(): void
     {
         DB::table('settings')->where('key', 'upload18_api_key')->delete();
 
-        // no install data
-        BundledKey::$exampleSqlPath = storage_path('framework/testing/no-such-example.sql');
+        // 1.3.0 ships no key (shippedKey() is null), so nothing is stored.
         $this->migrationsModeSettings();
         $this->assertNull($this->storedKey());
 
-        // install data whose key is not one (too short, spaces)
-        $this->shippedKeyInInstallData('short');
-        $this->migrationsModeSettings();
+        // A blank / whitespace-only shipped value is trimmed away and nothing is stored either.
+        $this->migrationsModeSettings('   ');
         $this->assertNull($this->storedKey());
     }
 
@@ -278,11 +282,28 @@ class InstallerRoundOneTest extends TestCase
         $method->invoke(new Installer(), ['username' => 'owner', 'email' => 'owner@mysite.net', 'password' => 'x'], $this->appValues($app));
     }
 
-    /** What "Run migrations and seeders" does to the settings after the seeders: the bundled defaults, then the core settings. */
-    private function migrationsModeSettings(): void
+    /**
+     * What "Run migrations and seeders" does to the settings after the seeders: apply the shipped Upload18 key (if any),
+     * then write the core settings. $shipped injects a package key through the installer's protected seam (null = the real
+     * BundledKey::shippedKey(), which 1.3.0 always answers null).
+     */
+    private function migrationsModeSettings(?string $shipped = null): void
     {
-        (new \ReflectionMethod(Installer::class, 'applyShippedUpload18Key'))->invoke(new Installer());
+        (new \ReflectionMethod(Installer::class, 'applyShippedUpload18Key'))->invoke($this->installer($shipped));
         $this->writeCoreSettings();
+    }
+
+    /** An Installer whose protected shippedUpload18Key() answers $shipped (null = the real, always-null BundledKey). */
+    private function installer(?string $shipped = null): Installer
+    {
+        if ($shipped === null) {
+            return new Installer();
+        }
+
+        $installer = \Mockery::mock(Installer::class)->makePartial()->shouldAllowMockingProtectedMethods();
+        $installer->shouldReceive('shippedUpload18Key')->andReturn($shipped);
+
+        return $installer;
     }
 
     private function storedKey(): ?string
@@ -296,15 +317,6 @@ class InstallerRoundOneTest extends TestCase
             'name' => 'My site', 'url' => 'https://mysite.net', 'mail_mailer' => 'log', 'mail_host' => '', 'mail_port' => '587',
             'mail_username' => '', 'mail_password' => '', 'mail_encryption' => '', 'mail_from_address' => '',
         ];
-    }
-
-    /** Install data (an example.sql) whose settings hold this upload18_api_key row. */
-    private function shippedKeyInInstallData(string $key): void
-    {
-        $this->sqlFile ??= storage_path('framework/testing/r1fx-example-'.uniqid().'.sql');
-        @mkdir(dirname($this->sqlFile), 0777, true);
-        file_put_contents($this->sqlFile, "INSERT INTO `settings` VALUES\n(1,'site_name','AVDBCMS','general',NULL,NULL),\n(2,'upload18_api_key','".$key."','uploads',NULL,NULL);\n");
-        BundledKey::$exampleSqlPath = $this->sqlFile;
     }
 
     private function env(string $key, string $value): void

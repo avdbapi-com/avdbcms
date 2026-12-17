@@ -36,10 +36,12 @@ return [
     ],
     'upload18' => [
         'api_key' => env('UPLOAD18_API_KEY', ''),
-        'api_url' => env('UPLOAD18_API_URL', 'https://upload18.org/api'),
+        'api_url' => env('UPLOAD18_API_URL', 'https://upload18.to/api'),
         'default_cid' => env('UPLOAD18_DEFAULT_CID', '15'),
         'default_mycid' => env('UPLOAD18_DEFAULT_MYCID', '0'),
         'default_fid' => env('UPLOAD18_DEFAULT_FID', '18'),
+        'folder_id' => env('UPLOAD18_FOLDER_ID', '0'),
+        'force_ipv4' => env('UPLOAD18_FORCE_IPV4', false),
         'allow_server_fallback' => env('UPLOAD18_ALLOW_SERVER_FALLBACK', false),
     ],
     'paypal' => [

@@ -42,7 +42,6 @@
     $isProcessing = \App\Support\Upload18\UploadClaims::isProcessing($video);
     $uploading = (bool) $video->is_uploading;
     $readyThumbnails = $video->thumbnails->whereIn('status', [ThumbnailStatus::GENERATED, ThumbnailStatus::UPLOADED])->count();
-    $shouldAutoGenerateThumbnails = $draft && $video->is_draft && $video->embed_code && $readyThumbnails === 0;
     $thumbnailTarget = max(1, min(5, (int) config('site.upload18_thumbnail_count', 3)));
     $initialThumbnails = $video->thumbnails
         ->sortBy('id')
@@ -202,7 +201,7 @@
                     <div class="mk-panel__head">
                         <h2 class="mk-panel__title" id="mk-thumb-title">{{ __('Thumbnail') }}</h2>
                         <p class="mk-panel__sub">
-                            @if($draft && $readyThumbnails < $thumbnailTarget && ($uploading || $shouldAutoGenerateThumbnails))
+                            @if($draft && $readyThumbnails < $thumbnailTarget && $uploading)
                                 {{ trans_choice(':ready of :count picture ready. You can fill in the details now.|:ready of :count pictures ready. You can fill in the details now.', $thumbnailTarget, ['ready' => $readyThumbnails, 'count' => $thumbnailTarget]) }}
                             @else
                                 {{ __('Pick the picture viewers see first. A clear picture gets more clicks.') }}
@@ -211,7 +210,7 @@
                     </div>
                     <div class="mk-panel__body">
                         @php
-                            $expectedThumbs = $draft && ($uploading || $shouldAutoGenerateThumbnails) ? $thumbnailTarget : 0;
+                            $expectedThumbs = $draft && $uploading ? $thumbnailTarget : 0;
                             $checkedThumb = $thumbs->first(fn ($t) => (string) $selectedThumb === (string) $t['id'] && in_array($t['status'], [ThumbnailStatus::GENERATED->value, ThumbnailStatus::UPLOADED->value], true));
                             $fallbackThumb = $checkedThumb ? null : $thumbs->firstWhere('is_active', true);
                         @endphp
@@ -344,7 +343,7 @@
                      finished video prints the preview alone (lean page content, 4.3). x-show keeps each state's
                      display (style="display:none" until Alpine starts); the [hidden] attribute they had before is
                      display:none !important in Bootstrap's reboot, so "almost ready" could never show. --}}
-                <section @class(['mk-panel', 'mk-preview-panel', 'mk-preview-panel--generating' => $shouldAutoGenerateThumbnails]) data-order="preview" aria-label="{{ __('Preview') }}"
+                <section @class(['mk-panel', 'mk-preview-panel']) data-order="preview" aria-label="{{ __('Preview') }}"
                          @if($previewStates) x-data="{ state: @js($uploading ? 'processing' : 'ready') }" @uploaded.window="state = 'almost'" @terminate.window="state = 'ready'" @endif>
                     {{-- R1-092: while a processing state shows, it takes the whole compact preview row on phones (_studio.scss) --}}
                     <div @class(['mk-preview', 'mk-preview--busy' => $previewStates && $uploading]) @if($previewStates) :class="{ 'mk-preview--busy': state !== 'ready' }" @endif>
@@ -406,38 +405,6 @@
                             </div>
                         </div>
                     </div>
-                    @if($shouldAutoGenerateThumbnails)
-                        <div id="thumb-processing" role="status" aria-live="polite">
-                            <div class="tp-ring">
-                                <svg viewBox="0 0 140 140" aria-hidden="true">
-                                    <circle class="tp-bg" cx="70" cy="70" r="65"/>
-                                    <circle class="tp-progress" id="tp-progress" cx="70" cy="70" r="65"/>
-                                </svg>
-                                <div class="tp-number" id="tp-number">0%</div>
-                            </div>
-                            <div class="tp-status" id="tp-status">
-                                <i class="fa-solid fa-cloud-arrow-up me-2" aria-hidden="true"></i>
-                                {{ __('Processing video...') }}
-                            </div>
-                            <div id="tp-steps">
-                                <div class="tp-step active" id="step-process">
-                                    <span class="tp-spin"><i class="fa-solid fa-gear" aria-hidden="true"></i></span>
-                                    <span>{{ __('Video processing') }}</span>
-                                </div>
-                                <div class="tp-step" id="step-stream">
-                                    <span class="pending"><i class="fa-regular fa-circle" aria-hidden="true"></i></span>
-                                    <span>{{ __('Loading stream') }}</span>
-                                </div>
-                                <div class="tp-step" id="step-capture">
-                                    <span class="pending"><i class="fa-regular fa-circle" aria-hidden="true"></i></span>
-                                    <span>{{ __('Capturing thumbnails') }}</span>
-                                </div>
-                            </div>
-                            <button type="button" class="mk-btn mk-btn--secondary mk-btn--sm" id="tp-skip-always">
-                                <i class="fa-solid fa-forward" aria-hidden="true"></i><span>{{ __('Skip & upload manually') }}</span>
-                            </button>
-                        </div>
-                    @endif
                 </section>
 
                 <section class="mk-panel" data-order="visibility" aria-labelledby="mk-visibility-title">

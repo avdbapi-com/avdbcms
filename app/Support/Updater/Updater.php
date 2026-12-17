@@ -224,6 +224,8 @@ final class Updater
 
             return $plan !== null && self::unsettled($plan) ? $this->settleFailure($plan) : $plan;
         } finally {
+            // A swap the hook rolled back is over: the scheduler lock goes with it (carry-over C1).
+            $this->trackSwapLock();
             $this->store->unlock($lock);
         }
     }
@@ -424,6 +426,33 @@ final class Updater
     }
 
     /**
+     * Keep the scheduler lock (App\Support\Updater\UpdateLock, carry-over C1) in step with the plan: while the files are
+     * being swapped or put back, or the swap is over but the database step is not (status swapping / rolling-back /
+     * swapped / migrating), the lock is written (refreshed); once the plan is anywhere else (installed, undone, failed,
+     * cancelled, or still an earlier step like downloading) it is removed. Run by locked() after every step, start,
+     * finish, cancel and undo, and by plan() when it settles a swap the hook rolled back, always under the update lock,
+     * so two requests never race over it; the plan is read from disk, so it is whatever the work just wrote. The swap
+     * itself runs in the maintenance hook without Laravel, so goDown() writes the lock before it installs the hook, and
+     * finish() refreshes it right before the migrations. A crashed update's lock ages out after UpdateLock::TTL, so the
+     * scheduler never depends on this running again.
+     */
+    private function trackSwapLock(): void
+    {
+        try {
+            $plan = $this->store->get();
+            $status = is_array($plan) ? (string) ($plan['status'] ?? '') : '';
+
+            if (in_array($status, ['swapping', 'rolling-back', 'swapped', 'migrating'], true)) {
+                UpdateLock::write($this->paths->storage);
+            } else {
+                UpdateLock::release($this->paths->storage);
+            }
+        } catch (Throwable) {
+            // The lock is a courtesy to the scheduler and ages out on its own; never in the way of the update's answer.
+        }
+    }
+
+    /**
      * After the swap (already the new code): the database step, state.json, clean-up. The plan, the work folder and
      * state.json may come from the version before (its steps ran up to the swap): nothing here needs a key that an
      * older version does not write.
@@ -493,6 +522,9 @@ final class Updater
                 }
 
                 $this->store->put($plan);
+                // The database step runs in this request: the scheduler lock is refreshed first, so a schedule:run that
+                // starts now never boots against a half-migrated database however long the swap took (carry-over C1).
+                UpdateLock::write($this->paths->storage);
                 $result = PendingMigrations::run();
 
                 if ($result['busy']) {
@@ -1654,6 +1686,16 @@ final class Updater
         $plan['step_at'] = time();
         // The plan says "swapping" before the hook exists: a hook that finds no swapping plan takes itself away.
         $this->store->put($plan);
+        // The swap runs in the hook, without Laravel, so the scheduler lock goes up now, before the hook can move a file
+        // (carry-over C1): a schedule:run that starts during the swap ends before it boots (App\Console\Kernel::handle()).
+        UpdateLock::write($this->paths->storage);
+        // Workers finish their current job and exit, so none serves requests against half-swapped code; one that
+        // restarts during the swap waits the lock out (App\Console\Kernel::handle()).
+        try {
+            Artisan::call('queue:restart');
+        } catch (Throwable) {
+            // Best effort: never let queue:restart stop the update.
+        }
 
         try {
             $this->hook->install($this->hookConfig($plan, $jobFile));
@@ -1662,6 +1704,8 @@ final class Updater
                 $plan['status'] = 'preparing';
                 unset($plan['swap']);
                 $this->store->put($plan);
+                // No file moves: the scheduler may run again.
+                UpdateLock::release($this->paths->storage);
             }
 
             throw $e;
@@ -2623,6 +2667,8 @@ final class Updater
         try {
             return $work();
         } finally {
+            // The scheduler lock follows what the work left in the plan, before another request may change it.
+            $this->trackSwapLock();
             $this->holding = false;
             $this->store->unlock($lock);
         }

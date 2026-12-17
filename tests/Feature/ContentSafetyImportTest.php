@@ -375,7 +375,7 @@ class ContentSafetyImportTest extends TestCase
     private function assertPostersNotFetched(array $ids): void
     {
         foreach ($ids as $id) {
-            Http::assertNotSent(fn (HttpRequest $request): bool => str_contains($request->url(), 'img.test/'.$id.'.jpg'));
+            Http::assertNotSent(fn (HttpRequest $request): bool => str_contains($request->url(), 'example.com/'.$id.'.jpg'));
         }
     }
 
@@ -452,7 +452,7 @@ class ContentSafetyImportTest extends TestCase
                 return Http::response(['code' => 1, 'total' => count($list), 'pagecount' => 1, 'list' => $list], 200);
             }
 
-            if (str_contains($url, 'img.test/')) {
+            if (str_contains($url, 'example.com/')) {
                 return Http::response(base64_decode(self::PNG), 200, ['Content-Type' => 'image/png']);
             }
 
@@ -489,7 +489,7 @@ class ContentSafetyImportTest extends TestCase
             'time' => '00:20:00',
             'vod_pubdate' => '2026-10-01',
             'vod_time' => '2026-10-02 00:00:00',
-            'poster_url' => 'https://img.test/'.$id.'.jpg',
+            'poster_url' => 'https://example.com/'.$id.'.jpg',
             'episodes' => ['server_data' => 'item-'.$id],
         ], $overrides);
     }
@@ -519,7 +519,7 @@ class ContentSafetyImportTest extends TestCase
             'category' => [],
             'time' => '00:12:00',
             'quality' => 'HD',
-            'poster_url' => 'https://img.test/'.$id.'.jpg',
+            'poster_url' => 'https://example.com/'.$id.'.jpg',
             'episodes' => ['server_data' => ['Full' => ['link_embed' => 'https://embed.test/v/'.$id]]],
         ], $overrides);
     }

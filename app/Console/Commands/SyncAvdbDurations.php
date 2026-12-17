@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Video;
 use App\Support\AvdbDurationBackfill;
+use App\Support\OutboundUrl;
 use App\Support\RemoteVideoDuration;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -20,8 +21,8 @@ class SyncAvdbDurations extends Command
         {--retry-minutes=60 : Wait this many minutes before retrying a video that could not resolve}
         {--max-runtime=0 : Stop after this many seconds when --until-empty is used; 0 means no time limit}
         {--watch-retries : Keep running when unresolved videos are waiting for their retry window}
-        {--remote-concurrency=25 : Concurrent Upload18/player lookups per batch}
-        {--remote-timeout=8 : Timeout seconds for each Upload18/player request}
+        {--remote-concurrency=25 : Kept for compatibility; Upload18 player/HLS duration lookups were retired in 1.3.0}
+        {--remote-timeout=8 : Seconds allowed for each AVDB (avdbapi.com) detail request}
         {--show-items : Print each updated video}
         {--dry-run : Show updates without writing}';
 
@@ -29,24 +30,23 @@ class SyncAvdbDurations extends Command
 
     private const API = 'https://avdbapi.com/api.php/provide/vod';
 
-    private const REMOTE_FAILURE_THRESHOLD = 3;
-
-    private const REMOTE_COOLDOWN_SECONDS = 60;
-
-    private const SLOW_REMOTE_SECONDS = 12.0;
-
     private const DURATION_SYNC_INDEX = 'videos_avdb_missing_duration_metric_idx';
+
+    /**
+     * After this many feed answers that carried no duration for a video, stop re-checking it (IMPORTERS-9). The feed has
+     * no running time for it (1.3.0 no longer scrapes the player), so without a cap the --watch-retries loop would re-ask
+     * the provider for it every retry window forever and never settle. A transient API failure is not counted (the chunk
+     * is skipped, not marked), so only genuine "no duration in the feed" answers reach the cap.
+     */
+    private const MAX_FAILED_ATTEMPTS = 8;
 
     /** @var resource|null */
     private $lockHandle = null;
 
     private string $durationStopToken = '';
 
-    private int $remoteFailureStreak = 0;
-
-    private int $remotePausedUntil = 0;
-
-    private bool $lastRemoteLookupSkipped = false;
+    /** Resolved once per run: the AVDB-compatible API base to query, honouring a site's custom base (IMPORTERS-14). */
+    private ?string $apiBase = null;
 
     public function handle(): int
     {
@@ -74,7 +74,7 @@ class SyncAvdbDurations extends Command
         $retryMinutes = max(0, (int) $this->option('retry-minutes'));
         $maxRuntime = max(0, (int) $this->option('max-runtime'));
         $watchRetries = (bool) $this->option('watch-retries');
-        $remoteConcurrency = max(1, min(100, (int) $this->option('remote-concurrency')));
+        // --remote-timeout now sizes the AVDB (avdbapi.com) detail request; Upload18 player/HLS scraping is retired.
         $remoteTimeout = max(2, min(30, (int) $this->option('remote-timeout')));
         $startedAt = time();
         $deadline = $maxRuntime > 0 ? $startedAt + $maxRuntime : null;
@@ -91,7 +91,7 @@ class SyncAvdbDurations extends Command
             }
 
             $batchLimit = $untilEmpty ? min($limit, $chunkSize) : $limit;
-            $result = $this->syncDurationBatch($batchLimit, $chunkSize, $retryMinutes, $remoteConcurrency, $remoteTimeout, $deadline);
+            $result = $this->syncDurationBatch($batchLimit, $chunkSize, $retryMinutes, $remoteTimeout, $deadline);
             $totalScanned += $result['scanned'];
             $totalUpdated += $result['updated'];
             $totalMissing += $result['missing'];
@@ -100,17 +100,6 @@ class SyncAvdbDurations extends Command
                 $this->info("AVDB duration sync stopped because a clean/reimport requested a fresh worker. Scanned {$totalScanned}; updated {$totalUpdated}; {$totalMissing} could not resolve yet.");
 
                 return self::SUCCESS;
-            }
-
-            if (($result['remote_skipped'] ?? 0) > 0) {
-                $this->line("Upload18 duration lookup is paused; waiting to retry {$result['remote_skipped']} remote-only ".\Illuminate\Support\Str::plural('video', (int) $result['remote_skipped']).'.');
-                if ($this->timeLimitReached($deadline)) {
-                    $this->info("AVDB duration sync paused after {$maxRuntime}s. Scanned {$totalScanned}; updated {$totalUpdated}; {$totalMissing} could not resolve yet.");
-
-                    return self::SUCCESS;
-                }
-
-                $this->sleepWhileWatching(max(1, min(60, $this->remotePauseRemainingSeconds(), $this->secondsUntilDeadline($deadline))));
             }
 
             if (! $untilEmpty) {
@@ -164,6 +153,14 @@ class SyncAvdbDurations extends Command
             )
             ->whereNotNull('avdb_id')
             ->missingDuration()
+            // IMPORTERS-9: a video the feed never has a duration for (capped) is no longer "waiting", so the
+            // --watch-retries loop can report "caught up" and exit instead of waiting on it forever.
+            ->when(Schema::hasColumn('videos', 'avdb_duration_sync_failed_count'), function ($query): void {
+                $query->where(function ($capped): void {
+                    $capped->whereNull('avdb_duration_sync_failed_count')
+                        ->orWhere('avdb_duration_sync_failed_count', '<', self::MAX_FAILED_ATTEMPTS);
+                });
+            })
             ->count();
     }
 
@@ -178,9 +175,9 @@ class SyncAvdbDurations extends Command
     }
 
     /**
-     * @return array{scanned: int, updated: int, missing: int, remote_skipped: int}
+     * @return array{scanned: int, updated: int, missing: int}
      */
-    private function syncDurationBatch(int $limit, int $chunkSize, int $retryMinutes, int $remoteConcurrency, int $remoteTimeout, ?int $deadline = null): array
+    private function syncDurationBatch(int $limit, int $chunkSize, int $retryMinutes, int $remoteTimeout, ?int $deadline = null): array
     {
         $hasAttemptedAt = Schema::hasColumn('videos', 'avdb_duration_sync_attempted_at');
         $hasFailedCount = Schema::hasColumn('videos', 'avdb_duration_sync_failed_count');
@@ -224,6 +221,13 @@ class SyncAvdbDurations extends Command
                             ->orWhere('avdb_duration_sync_attempted_at', '<=', $retryBefore);
                     });
                 })
+                // IMPORTERS-9: stop re-checking a video the feed never has a duration for, so the retry loop settles.
+                ->when($hasFailedCount, function ($query): void {
+                    $query->where(function ($capped): void {
+                        $capped->whereNull('avdb_duration_sync_failed_count')
+                            ->orWhere('avdb_duration_sync_failed_count', '<', self::MAX_FAILED_ATTEMPTS);
+                    });
+                })
                 ->when(
                     DB::connection()->getDriverName() === 'mysql' && $this->durationSyncIndexExists(),
                     fn ($query) => $query->forceIndex(self::DURATION_SYNC_INDEX)
@@ -241,12 +245,11 @@ class SyncAvdbDurations extends Command
         }
 
         if ($videos->isEmpty()) {
-            return ['scanned' => 0, 'updated' => 0, 'missing' => 0, 'remote_skipped' => 0];
+            return ['scanned' => 0, 'updated' => 0, 'missing' => 0];
         }
 
         $updated = 0;
         $missing = 0;
-        $remoteSkipped = 0;
         $scanned = 0;
         $dryRun = (bool) $this->option('dry-run');
         $showItems = (bool) $this->option('show-items');
@@ -265,8 +268,10 @@ class SyncAvdbDurations extends Command
             $apiTimeout = max(5, min(15, $remoteTimeout + 5));
 
             try {
+                $apiBase = $this->resolveApiBase();
                 $response = Http::timeout($apiTimeout)
-                    ->get(self::API, [
+                    ->withOptions(OutboundUrl::options($apiBase))
+                    ->get($apiBase, [
                         'ac' => 'detail',
                         'ids' => $ids->implode(','),
                     ]);
@@ -294,8 +299,7 @@ class SyncAvdbDurations extends Command
                     $durationItems[(int) $video->avdb_id] = $item;
                 }
             }
-            $durationsByAvdbId = $this->durationsFromItems($durationItems, $remoteConcurrency, $remoteTimeout);
-            $remoteLookupSkipped = $this->lastRemoteLookupSkipped;
+            $durationsByAvdbId = $this->durationsFromItems($durationItems);
 
             if ($this->timeLimitReached($deadline)) {
                 break;
@@ -313,13 +317,8 @@ class SyncAvdbDurations extends Command
                 $seconds = $durationsByAvdbId[(int) $video->avdb_id] ?? null;
 
                 if (! $seconds) {
-                    $item = $durationItems[(int) $video->avdb_id] ?? null;
-                    if ($remoteLookupSkipped && is_array($item) && $this->itemNeedsRemoteDuration($item)) {
-                        $remoteSkipped++;
-
-                        continue;
-                    }
-
+                    // No duration in the feed for this item: record the attempt so the retry window throttles it,
+                    // instead of re-checking it every tick (1.3.0 no longer scrapes the player for a duration).
                     $missing++;
                     $this->markDurationAttempt($video->id, false, $dryRun);
 
@@ -351,7 +350,7 @@ class SyncAvdbDurations extends Command
             }
         }
 
-        return ['scanned' => $scanned, 'updated' => $updated, 'missing' => $missing, 'remote_skipped' => $remoteSkipped];
+        return ['scanned' => $scanned, 'updated' => $updated, 'missing' => $missing];
     }
 
     private function timeLimitReached(?int $deadline): bool
@@ -455,88 +454,50 @@ class SyncAvdbDurations extends Command
     }
 
     /**
+     * Durations for a chunk of AVDB feed items, keyed by AVDB id: each item's own feed duration, or null when
+     * the feed carries none. 1.3.0 reads durations from the feed only — Upload18 player/HLS scraping is retired
+     * (see App\Support\RemoteVideoDuration), so there is no remote pause/cooldown to manage any more.
+     *
      * @param  array<int, array<string, mixed>>  $items
      * @return array<int, int|null>
      */
-    private function durationsFromItems(array $items, int $remoteConcurrency, int $remoteTimeout): array
+    /**
+     * The AVDB-compatible API base to query for durations (IMPORTERS-14). A site importing from another MacCMS-compatible
+     * provider configures its base in Settings (site.avdb_api_base_url); querying the default avdbapi.com by numeric id
+     * would return an unrelated video's duration with the same id. Honour the configured base when it is a public
+     * internet address, otherwise fall back to the default. Resolved once per run.
+     */
+    private function resolveApiBase(): string
     {
-        $this->lastRemoteLookupSkipped = false;
+        if ($this->apiBase !== null) {
+            return $this->apiBase;
+        }
 
+        // IMPORTERS-14: honour the AVDB API base the admin configured for imports. It is stored per schedule in
+        // AvdbImportSchedule->settings['api_base_url']; the old config('site.avdb_api_base_url') key is set nowhere, so
+        // reading only it always fell through to the default. Use the most recently changed schedule whose base is a
+        // public vod feed; anything else (no schedule, a different format) safely keeps the default base.
+        try {
+            foreach (\App\Models\AvdbImportSchedule::query()->orderByDesc('updated_at')->limit(5)->get() as $schedule) {
+                $base = rtrim(str_replace('{locale}', 'en', trim((string) (((array) $schedule->settings)['api_base_url'] ?? ''))), '/');
+                if ($base !== '' && str_contains($base, '/provide/vod') && OutboundUrl::isPublic($base)) {
+                    return $this->apiBase = $base;
+                }
+            }
+        } catch (\Throwable) {
+            // fall through to the default
+        }
+
+        return $this->apiBase = self::API;
+    }
+
+    private function durationsFromItems(array $items): array
+    {
         if ($items === []) {
             return [];
         }
 
-        $remoteCandidates = 0;
-        foreach ($items as $item) {
-            if (
-                RemoteVideoDuration::fromDurationFields($item) === null
-                && RemoteVideoDuration::playableLinkFromAvdbItem($item) !== null
-            ) {
-                $remoteCandidates++;
-            }
-        }
-
-        if (! $this->remoteLookupAllowed()) {
-            $this->lastRemoteLookupSkipped = $remoteCandidates > 0;
-
-            return RemoteVideoDuration::fromAvdbItems($items, false, $remoteConcurrency, $remoteTimeout);
-        }
-
-        $startedAt = microtime(true);
-        $durations = RemoteVideoDuration::fromAvdbItems($items, true, $remoteConcurrency, $remoteTimeout);
-        $elapsed = microtime(true) - $startedAt;
-
-        if ($remoteCandidates > 0) {
-            $resolvedRemote = 0;
-            foreach ($items as $avdbId => $item) {
-                if (
-                    RemoteVideoDuration::fromDurationFields($item) === null
-                    && array_key_exists((int) $avdbId, $durations)
-                    && $durations[(int) $avdbId] !== null
-                ) {
-                    $resolvedRemote++;
-                }
-            }
-
-            $this->recordRemoteLookupBatchResult($resolvedRemote, $remoteCandidates - $resolvedRemote, $elapsed);
-        }
-
-        return $durations;
-    }
-
-    private function itemNeedsRemoteDuration(array $item): bool
-    {
-        return RemoteVideoDuration::fromDurationFields($item) === null
-            && RemoteVideoDuration::playableLinkFromAvdbItem($item) !== null;
-    }
-
-    private function remoteLookupAllowed(): bool
-    {
-        return $this->remotePausedUntil <= time();
-    }
-
-    private function remotePauseRemainingSeconds(): int
-    {
-        return max(1, $this->remotePausedUntil - time());
-    }
-
-    private function recordRemoteLookupBatchResult(int $resolved, int $failed, float $elapsed): void
-    {
-        if ($resolved > 0) {
-            $this->remoteFailureStreak = 0;
-        }
-
-        if ($failed <= 0) {
-            return;
-        }
-
-        $this->remoteFailureStreak += $failed;
-
-        if ($elapsed >= self::SLOW_REMOTE_SECONDS || $this->remoteFailureStreak >= self::REMOTE_FAILURE_THRESHOLD) {
-            $this->remotePausedUntil = time() + self::REMOTE_COOLDOWN_SECONDS;
-            $this->warn('Upload18 duration lookup is slow/unavailable; pausing remote duration lookups for '.self::REMOTE_COOLDOWN_SECONDS.' seconds.');
-            $this->remoteFailureStreak = 0;
-        }
+        return RemoteVideoDuration::fromAvdbItems($items, false);
     }
 
     private function formatSeconds(int $seconds): string

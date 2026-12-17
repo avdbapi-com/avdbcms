@@ -276,12 +276,12 @@ class AdminRound1TextsTest extends TestCase
 
     public function test_an_english_menu_path_is_isolated_on_a_right_to_left_page(): void
     {
-        $text = 'Create your own key at upload18.org > API > Keys & security > Restricted keys: tick Upload and Read.';
+        $text = 'Create your own key at upload18.to > API > Keys & security > Restricted keys: tick Upload and Read.';
 
         $this->assertSame($text, AdminText::isolatePaths($text, false), 'left to right: unchanged');
         // An English sentence on a right-to-left page is isolated from its first word up to the path's end (it is all
         // left to right anyway); in a translated sentence only the path is.
-        $this->assertSame("\u{2066}Create your own key at upload18.org > API > Keys & security > Restricted keys\u{2069}: tick Upload and Read.", AdminText::isolatePaths($text, true));
+        $this->assertSame("\u{2066}Create your own key at upload18.to > API > Keys & security > Restricted keys\u{2069}: tick Upload and Read.", AdminText::isolatePaths($text, true));
         $this->assertSame("في \u{2066}Upload18 > API > Keys & security\u{2069}، ولا", AdminText::isolatePaths('في Upload18 > API > Keys & security، ولا', true));
         $this->assertSame('No path here.', AdminText::isolatePaths('No path here.', true));
         // A key prefix ends with "_", which a right-to-left line moves to the other end ("_whsec"): isolate() keeps it.
@@ -303,7 +303,7 @@ class AdminRound1TextsTest extends TestCase
             ->get('/admin/settings/videos')->assertOk()->getContent();
         $this->assertStringContainsString('<bdi dir="ltr">Upload18 &gt; API &gt; Keys &amp; security</bdi>', $html, 'the Upload18 key help');
         // The card's how-to: the whole menu path in one isolated run (English, or inside the Arabic sentence).
-        $this->assertMatchesRegularExpression('#<bdi dir="ltr">[^<]*upload18\.org &gt; API &gt; Keys &amp; security &gt; Restricted keys</bdi>#u', $html, 'the Upload18 card text');
+        $this->assertMatchesRegularExpression('#<bdi dir="ltr">[^<]*upload18\.to &gt; API &gt; Keys &amp; security &gt; Restricted keys</bdi>#u', $html, 'the Upload18 card text');
         $this->assertStringNotContainsString("\u{2066}Upload18", $html);
         $this->assertStringNotContainsString("\u{2066}Create your own key", $html);
     }

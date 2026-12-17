@@ -33,6 +33,8 @@ class StatusProbeController
     /** Probe => seconds a good answer is kept. */
     public const PROBES = [
         'provider' => 300,
+        // Does the saved Upload18 key work from this server? (upload18.to binds a key to a whitelist of public IPs.)
+        'upload18' => 300,
         'folders' => 600,
         'schedule' => 300,
         'redis' => 60,
@@ -93,6 +95,7 @@ class StatusProbeController
         try {
             $result = match ($probe) {
                 'provider' => self::provider(),
+                'upload18' => self::upload18(),
                 'folders' => self::folders(),
                 'schedule' => self::schedule(),
                 'redis' => self::redis(),
@@ -217,6 +220,32 @@ class StatusProbeController
             'data' => ['providers' => $answers],
             'action' => $down === [] ? null : self::action(__('See imports'), 'admin.avdb-import.index'),
         ];
+    }
+
+    /**
+     * Does the saved Upload18 key work from this server? (The video host member uploads go through: upload18.to binds a
+     * key to a whitelist of public IPs.) The answer comes from App\Http\Controllers\Admin\Upload18DiagnosticsController,
+     * the site's one store of Upload18's /keyinfo answer (a day for a working key, ten minutes for no answer or for a fix
+     * made on upload18.to), so this runs no network call unless that answer is due, and then for four seconds at most.
+     * A save of the uploads settings drops this probe's answer (SettingsController), so Home follows a new key, address
+     * or IPv4 switch at once. Never "danger": a key the owner has not set up yet stops member uploads but is no fault of
+     * the site itself, so it is a warning with a link to fix it.
+     */
+    private static function upload18(): array
+    {
+        $result = Upload18DiagnosticsController::probeResult(
+            Upload18DiagnosticsController::connection(new \App\Services\Upload18Service())
+        );
+
+        if (($result['status'] ?? '') !== 'ok') {
+            $url = AdminNav::url(['route' => 'admin.settings.page', 'params' => ['page' => 'videos']], false);
+
+            if ($url !== null) {
+                $result['action'] = ['label' => __('Open Upload18 settings'), 'url' => $url];
+            }
+        }
+
+        return $result;
     }
 
     /** Sizes of the folders on the Cache & storage page (each walk stops after the time budget). */

@@ -175,6 +175,16 @@ MOVED_CARDS = [
 # value)}. The spec stays as it was reviewed; apply_setting_fixes() puts the new value in before the config and the
 # Ctrl+K rows are built, and stops when the spec holds neither value (the spec was edited: check the fix again).
 SETTING_FIXES = {
+    # 1.3.0: Upload18 moved to upload18.to and dropped its old domains. The live API address comes from
+    # config('services.upload18.api_url') (now https://upload18.to/api); this saved-value fallback, shown only when that
+    # config is unset, drops the old domain too. Normalising on save (App\Support\Upload18\Upload18Hosts::normalizeApiUrl,
+    # in SettingsController) rewrites any old-domain value an owner still has.
+    "upload18_api_url": {
+        "default": (
+            "config('services.upload18.api_url', 'https://upload18.org/api')",
+            "config('services.upload18.api_url', 'https://upload18.to/api')",
+        ),
+    },
     # 1.2.3 refresh (RI4-P1, owner's zero-config rule): "Ask new members to confirm their email" starts OFF, the same as
     # the bundled example.sql and the migration insert, so a site whose email is not set up yet never leaves new members
     # unable to upload or comment. The help tells the owner to turn it on once Settings > Email can send mail. A site that
@@ -480,14 +490,36 @@ SETTING_FIXES = {
         ),
     },
     # 1.2.3 (owner: "make sure in admin setting have docs or note for user know how to get new key from they
-    # account upload18"): which key to use. Members' browsers only get short-lived upload tokens made with it
-    # (App\Support\Upload18\BrowserUploadKey); the card checks what the saved key may do (Upload18 GET /keyinfo), its
-    # note (CARD_FIXES) says how to make one, and the link beside its title opens upload18.org/info/api.
+    # account upload18"): which key to use. Since 1.3.0 members' browsers never get the key or a token: for each upload
+    # the site asks Upload18 for a short-lived signed storage address (POST /directupload). The card checks what the
+    # saved key may do (Upload18 GET /keyinfo, App\Http\Controllers\Admin\Upload18DiagnosticsController), its note
+    # (CARD_FIXES) says how to make one, and the link beside its title opens Upload18Hosts::KEYS_PAGE.
     "upload18_api_key": {
         "help": (
             "Connects member uploads to your Upload18 account. Keep it private.",
             "Use a restricted key with Upload + Read made for this site in Upload18 > API > Keys & security, "
             "never your master key. Keep it private.",
+        ),
+    },
+    # 1.3.0: "mycid" is one of the owner's own Upload18 categories ("my category id", GET /getmyclass in Upload18's API
+    # v2.2), not a folder: the folder new uploads go to is "Upload18 upload folder" (upload18_folder_id, ADDED_SETTINGS),
+    # right after it. Two settings both called a folder left owners unable to tell which one to fill in.
+    "upload18_default_mycid": {
+        "label": ("Upload18 folder number", "Upload18 own category number"),
+        "help": (
+            "Your Upload18 folder for new uploads.",
+            "One of your own categories on Upload18 (My categories), given to new uploads. 0 means none.",
+        ),
+    },
+    # 1.3.0 (ADDENDUM A8): Upload18 takes upload pieces of at most 50 MB (50 000 000 bytes), so the piece size starts at
+    # 50 and stops there (SettingsController::upload18ChunkSizeMaxMb() is the save's maximum, which the field shows); the
+    # upload itself never sends more than 50 MB a piece whatever an older value says.
+    "upload18_chunk_size_mb": {
+        "default": (90, 50),
+        "help": (
+            "Big files are sent in pieces of this size (MB). Lower it if uploads fail on slow connections.",
+            "Big files are sent in pieces of this size (MB), at most 50: the largest piece Upload18 accepts. Lower it "
+            "if uploads fail on slow connections.",
         ),
     },
 }
@@ -537,16 +569,18 @@ CARD_FIXES = {
             "Each list has its own ad code and shape. An empty ad code shows no ad in that list.",
         ),
     },
-    # 1.2.3: every owner sees the Upload18 card now (LEVEL_FIXES), and should paste a key of their own (members'
-    # browsers only get upload tokens; the key help says which key, the link beside the title how to make one).
+    # 1.3.0: Upload18 moved to upload18.to, binds every key to a whitelist of public IPs, and no longer accepts the
+    # master key or the old shared AVDBCMS key. So every site needs its own restricted key (Upload + Read) with this
+    # server's public IP on the key's whitelist; the card checks the saved key and offers "Check connection" and "Show
+    # this server's public IP". The key help says which key, the link beside the title how to make one.
     # Round 1 (R1-153): the menu path holds Upload18's own screen names only (the steps on it follow in words), so a
     # right-to-left page can keep it in one piece (App\Support\AdminText::isolatePaths()).
     ("settings.videos", "upload18"): {
         "description": (
             "The service that stores member uploads. Only change these with Upload18 support.",
-            "New sites start with a shared AVDBCMS key, so uploads work at once. For your own site, make your own key: "
-            "open upload18.org > API > Keys & security > Restricted keys, tick Upload and Read, click Create key and "
-            "paste the key here.",
+            "Member uploads go through your own Upload18 account. On upload18.to > API > Keys & security > Restricted "
+            "keys, make a key with Upload and Read, add this server's public IP to the key's whitelist (1 to 5 "
+            "addresses), then paste the key here. Upload18 no longer accepts a master key or the old shared key.",
         ),
     },
     # 1.2.3: the Premium page follows the member pages' design, not the "Info pages" switches.
@@ -808,6 +842,11 @@ NO_FIELD = {
     "site.theme_id": "Derived: the theme chosen in Appearance (theme_preset).",
     "site.upload_chunk_size": "Derived: Upload piece size (upload18_chunk_size_mb).",
     "site.thumbnails_count": "Derived: Thumbnails made per upload (upload18_thumbnail_count).",
+    # 1.3.0: Upload18 on upload18.to. These three the site writes itself; the owner never sets them by hand (the player
+    # domain can be forced with "Upload18 player domain", upload18_play_host_override, which does have a field).
+    "upload18_play_host": "Automatic: the Upload18 playback domain the site last saw (App\\Support\\Upload18\\Upload18Playback), refreshed every six hours by the scheduler. To set one by hand, use \"Upload18 player domain\".",
+    "upload18_play_hosts_seen": "Internal: the Upload18 playback domains the site has seen (App\\Support\\Upload18\\Upload18Playback), so saved play addresses on an older one still open.",
+    "upload18_node_host": "Internal: the last Upload18 storage-node host /directupload returned, kept so the Content-Security-Policy connect-src list can allow it.",
     # Found by the site itself; an admin field could only break them.
     "site.trusted_proxies": "Automatic: this server, private networks and Cloudflare are trusted by themselves; a "
                             "server owner adds others in the .env file (TRUSTED_PROXIES, Developer mode > Developer "
@@ -1169,6 +1208,68 @@ ADDED_SETTINGS = [
             "control": "toggle row",
             "default": "'0'",
             "type": "bool",
+        },
+    },
+    # 1.3.0 (lane L4): Upload18 on upload18.to. Three new settings on Settings > Videos & uploads > Upload18 connection,
+    # saved in the uploads group with only_when_sent rules (SettingsController::settingsSchema), so fleet scripts that
+    # save the uploads group without them never turn them off or clear them. The old settings page shows all three and
+    # sends what it shows (its IPv4 switch with a hidden "0" first, since a browser leaves an unticked box out).
+    # upload18_play_host_override: the player domain the owner picks by hand; empty = follow Upload18's current one
+    # (App\Support\Upload18\Upload18Playback). SettingsController reduces it to a bare host with Upload18Hosts::cleanPlayHost.
+    {
+        "after": "upload18_api_url",
+        "setting": {
+            "key": "upload18_play_host_override",
+            "save_group": "uploads",
+            "old": {"tab": None, "section": None, "label": "", "help": ""},
+            "new": {"section": "settings", "page": "settings.videos", "url": "/admin/settings/videos#upload18_play_host_override",
+                    "card": "upload18", "card_title": "Upload18 connection"},
+            "level": "advanced",
+            "label": "Upload18 player domain",
+            "help": "Where Upload18 videos play. Leave it empty to follow Upload18 automatically; set it only if Upload18 "
+                    "tells you a new player domain.",
+            "copy_source": "written",
+            "control": "text",
+            "default": None,
+            "type": "string",
+        },
+    },
+    # upload18_force_ipv4: reach Upload18 over IPv4 only, for a server that has IPv6 but whitelisted only its IPv4 address
+    # (Upload18 binds a key to its whitelist; App\Services\Upload18Service resolves over IPv4 only when this is on).
+    {
+        "after": "upload18_play_host_override",
+        "setting": {
+            "key": "upload18_force_ipv4",
+            "save_group": "uploads",
+            "old": {"tab": None, "section": None, "label": "", "help": ""},
+            "new": {"section": "settings", "page": "settings.videos", "url": "/admin/settings/videos#upload18_force_ipv4",
+                    "card": "upload18", "card_title": "Upload18 connection"},
+            "level": "advanced",
+            "label": "Connect to Upload18 over IPv4 only",
+            "help": "Turn this on when the server reaches Upload18 over IPv6 but only its IPv4 address is on the key's "
+                    "whitelist. Off: the server chooses the address.",
+            "copy_source": "written",
+            "control": "toggle row",
+            "default": "'0'",
+            "type": "bool",
+        },
+    },
+    # upload18_folder_id: the Upload18 folder new uploads are placed in (the folder_id of POST /directupload); 0 = none.
+    {
+        "after": "upload18_default_mycid",
+        "setting": {
+            "key": "upload18_folder_id",
+            "save_group": "uploads",
+            "old": {"tab": None, "section": None, "label": "", "help": ""},
+            "new": {"section": "settings", "page": "settings.videos", "url": "/admin/settings/videos#upload18_folder_id",
+                    "card": "upload18", "card_title": "Upload18 connection"},
+            "level": "advanced",
+            "label": "Upload18 upload folder",
+            "help": "The Upload18 folder new uploads are placed in. 0 means no folder.",
+            "copy_source": "written",
+            "control": "number",
+            "default": "'0'",
+            "type": "string",
         },
     },
 ]

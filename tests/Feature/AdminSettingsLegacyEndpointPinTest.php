@@ -358,6 +358,11 @@ class AdminSettingsLegacyEndpointPinTest extends TestCase
 
     private function validValue(string $key, array $rules): string
     {
+        // 1.3.0: the player domain must be a real domain (SettingsController: Upload18Hosts::cleanPlayHost), stored as typed.
+        if ($key === 'upload18_play_host_override') {
+            return 'player.example.com';
+        }
+
         $max = null;
         $min = null;
 

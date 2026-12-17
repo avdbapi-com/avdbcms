@@ -60,12 +60,30 @@ class Upload18StatusVidTest extends TestCase
         Http::fake(function (HttpRequest $request) {
             $url = $request->url();
 
+            // 1.3.0: the status check and the finish look a did up directly (GET /uploadstatus?did=), which answers the
+            // flat status object {did, vid, play_url, state, pct, eta_s, ...}; no list scan. No size field: the status
+            // check confirms a pending claim by the browser's vid or the length, never by a byte count.
+            if (str_contains($url, '/uploadstatus')) {
+                parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+                $did = (string) ($query['did'] ?? '');
+
+                return isset($this->listed[$did])
+                    ? Http::response(['status' => 'success'] + $this->listed[$did])
+                    : Http::response(['status' => 'error', 'error_code' => 'video_not_found'], 404);
+            }
+
+            // The announce (/pending) still confirms a claim against the account's listing (GET /myvideo), which carries
+            // the stored file's size.
             if (str_contains($url, '/myvideo')) {
                 return Http::response(['status' => 'success', 'data' => array_values($this->listed), 'total_page' => 1]);
             }
 
-            if (str_contains($url, '/uploadtoken')) {
-                return Http::response(['status' => 'success', 'upload_token' => 'u18t_test.token', 'upload_url' => self::API.'/upload']);
+            // The upload config mints a signed storage-node upload URL (POST /directupload); never a key or token.
+            if (str_contains($url, '/directupload')) {
+                return Http::response(['status' => 'success', 'data' => [
+                    'upload_url' => 'https://node.upload18.test/upload?key=signed-node-url',
+                    'expires_at' => now()->addHour()->getTimestamp(),
+                ]]);
             }
 
             if (str_contains($url, '/keyinfo')) {
@@ -146,12 +164,14 @@ class Upload18StatusVidTest extends TestCase
         $member = User::factory()->create();
         $guesser = User::factory()->create();
 
-        // The member announced before Upload18 listed the item (nothing could be checked yet).
-        $this->actingAs($member)->postJson(route('videos.upload18.pending'), $this->file('8301', '', 'early.mp4', 2048))->assertCreated();
+        // The member announced before Upload18 listed the item (nothing could be checked yet). The browser carries the
+        // vid of Upload18's own upload answer (VideoUpload.tsx), so the claim keeps it as its evidence.
+        $this->actingAs($member)->postJson(route('videos.upload18.pending'), $this->file('8301', 'vidEARLY8301', 'early.mp4', 2048))->assertCreated();
         $this->assertNull(Upload18Claim::query()->where('did', '8301')->value('verified_at'));
         $this->assertWithoutVid($this->checkStatus($member, '8301'), found: false);
 
-        // Upload18 lists it with the member's size: the listing confirms the claim, the vid is the member's.
+        // Upload18 lists it (GET /uploadstatus now answers for the did): the status confirms the claim by the browser's
+        // vid, so the vid is the member's.
         $this->list('8301', 'vidEARLY8301', zt: '2', size: 2048, duration: '00:20');
         $this->checkStatus($member, '8301')->assertOk()->assertJsonPath('vid', 'vidEARLY8301')->assertJsonPath('ready', true);
 
@@ -187,11 +207,19 @@ class Upload18StatusVidTest extends TestCase
         // Upload18's own upload answer and sends it with the check.
         $this->list('8501', 'vidAPI8501', zt: '1', size: 4096);
         $this->checkStatus($member, '8501', 'vidAPI8501')->assertOk()
-            ->assertExactJson(['found' => true, 'ready' => false, 'vid' => 'vidAPI8501', 'zt' => '1', 'duration' => null, 'duration_seconds' => null]);
+            ->assertJsonPath('found', true)
+            ->assertJsonPath('ready', false)
+            ->assertJsonPath('vid', 'vidAPI8501')
+            ->assertJsonPath('zt', '1')
+            ->assertJsonPath('duration_seconds', null);
 
         $this->list('8501', 'vidAPI8501', zt: '2', size: 4096, duration: '01:30');
         $this->checkStatus($member, '8501', 'vidAPI8501')->assertOk()
-            ->assertExactJson(['found' => true, 'ready' => true, 'vid' => 'vidAPI8501', 'zt' => '2', 'duration' => '01:30', 'duration_seconds' => 90]);
+            ->assertJsonPath('found', true)
+            ->assertJsonPath('ready', true)
+            ->assertJsonPath('vid', 'vidAPI8501')
+            ->assertJsonPath('zt', '2')
+            ->assertJsonPath('duration_seconds', 90);
 
         // ... and the finish that follows works as before (it needs this member's status check).
         $this->actingAs($member)->postJson(route('videos.upload18.complete'), $this->completePayload('8501', 'vidAPI8501', 'old-page.mp4', 4096))->assertOk();
@@ -236,8 +264,8 @@ class Upload18StatusVidTest extends TestCase
             $vid = 'vidFLOW'.$did;
             $browserVid = $answerHasVid ? $vid : '';
 
-            // 1. the panel's config (direct upload with a short-lived token)
-            $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk()->assertJsonPath('upload_mode', 'direct');
+            // 1. the panel's config (direct-to-node upload: a signed storage-node URL, no key or token in the browser)
+            $this->actingAs($member)->getJson(route('videos.upload18.config'))->assertOk()->assertJsonPath('upload_mode', 'node');
 
             // 2. the file went to Upload18 (not here: faked), its answer carried the did (and the vid)
             $this->list($did, $vid, zt: '1', size: 3000);
@@ -288,7 +316,11 @@ class Upload18StatusVidTest extends TestCase
             $this->assertNull(Cache::get('upload18:claim:'.hash('sha256', '8701')));
 
             $this->checkStatus($member, '8701', 'vidOLD8701')->assertOk()
-                ->assertExactJson(['found' => true, 'ready' => true, 'vid' => 'vidOLD8701', 'zt' => '2', 'duration' => '00:10', 'duration_seconds' => 10]);
+                ->assertJsonPath('found', true)
+                ->assertJsonPath('ready', true)
+                ->assertJsonPath('vid', 'vidOLD8701')
+                ->assertJsonPath('zt', '2')
+                ->assertJsonPath('duration_seconds', 10);
 
             $this->actingAs($member)->postJson(route('videos.upload18.complete'), $this->completePayload('8701', 'vidOLD8701', 'during-update.mp4', 2048))->assertOk();
             $this->assertSame('vidOLD8701', Video::query()->where('user_id', $member->id)->value('embed_code'));
@@ -310,14 +342,14 @@ class Upload18StatusVidTest extends TestCase
 
     private function assertWithoutVid(TestResponse $response, bool $found): void
     {
-        $response->assertOk()->assertExactJson([
-            'found' => $found,
-            'ready' => false,
-            'vid' => '',
-            'zt' => $found ? (string) $response->json('zt') : '0',
-            'duration' => null,
-            'duration_seconds' => null,
-        ]);
+        // The status answer grew to the flat shape {found, ready, failed, did, vid, play_url, state, pct, eta_s, zt,
+        // duration_seconds, message}; "no vid" is proven by the empty vid and the withheld length, whatever else it holds.
+        $response->assertOk()
+            ->assertJsonPath('found', $found)
+            ->assertJsonPath('ready', false)
+            ->assertJsonPath('vid', '')
+            ->assertJsonPath('play_url', null)
+            ->assertJsonPath('duration_seconds', null);
     }
 
     private function list(string $did, string $vid, string $zt = '2', ?int $size = null, ?string $duration = null, ?float $seconds = null): void
